@@ -1307,7 +1307,12 @@ impl Connection<'_> {
                         && !conn.disable_keyboard
                     {
                         conn.android_privacy_pending = false;
-                        let _ = scrap::android::call_main_service_set_by_name("privacy_on", None, None);
+                        let conn_id = conn.inner.id().to_string();
+                        let _ = scrap::android::call_main_service_set_by_name(
+                            "privacy_on",
+                            Some(&conn_id),
+                            None,
+                        );
                     }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
@@ -5624,6 +5629,7 @@ impl Connection<'_> {
             && self.keyboard
             && !self.disable_keyboard
             && !raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key())
+            && !raii::AuthedConnID::has_other_remote_conn(self.inner.id())
         {
             #[cfg(target_os = "macos")]
             privacy_mode::macos::turn_off_before_lock(self.inner.id());
@@ -5652,12 +5658,18 @@ impl Connection<'_> {
                 && self.lock_after_session_end
                 && self.keyboard
                 && !self.disable_keyboard
+                && !raii::AuthedConnID::has_other_remote_conn(self.inner.id())
             {
                 Some("keep_off")
             } else {
                 None
             };
-            let _ = scrap::android::call_main_service_set_by_name("privacy_off", keep_off, None);
+            let conn_id = self.inner.id().to_string();
+            let _ = scrap::android::call_main_service_set_by_name(
+                "privacy_off",
+                keep_off,
+                Some(&conn_id),
+            );
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let data = ipc::Data::Close;
@@ -7257,6 +7269,13 @@ mod raii {
             conns
                 .iter()
                 .any(|c| Self::is_newer_session_remote(c, id, key))
+        }
+
+        pub fn has_other_remote_conn(exclude_id: i32) -> bool {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            conns
+                .iter()
+                .any(|c| c.conn_id != exclude_id && c.conn_type == AuthConnType::Remote)
         }
 
         pub fn new(

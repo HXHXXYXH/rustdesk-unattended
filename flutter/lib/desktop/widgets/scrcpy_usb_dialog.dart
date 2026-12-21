@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,15 +6,112 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
 /// Windows-only integrated USB Android privacy control panel powered by official scrcpy + adb.
-/// Provides 1-click true physical screen-off control (`scrcpy --turn-screen-off --stay-awake
-/// --power-off-on-close`), automatic official scrcpy-win64 download, 1-click RustDesk permanent
-/// MediaProjection grant (`PROJECT_MEDIA allow`), and 1-click Shizuku activation over USB.
+/// Provides multi-device targeting (`-s <serial>`), per-device session tracking, active RustDesk
+/// privacy-session conflict guard, Mainland China GitHub mirror auto-failover download with
+/// official SHA-256 verification, 1-click RustDesk permanent MediaProjection grant
+/// (`PROJECT_MEDIA allow`), and 1-click Shizuku activation over USB.
 Future<void> showScrcpyUsbControlDialog(BuildContext context) async {
   if (!Platform.isWindows) return;
   await showDialog<void>(
     context: context,
     builder: (ctx) => const _ScrcpyUsbControlDialog(),
   );
+}
+
+class _MirrorPreset {
+  final String id;
+  final String label;
+  final String prefix; // '' for direct GitHub
+
+  const _MirrorPreset(this.id, this.label, this.prefix);
+}
+
+class _ResolvedScrcpyRelease {
+  final String tag;
+  final String assetName;
+  final String downloadUrl;
+  final String? sha256Url;
+  final String? expectedSha256;
+
+  const _ResolvedScrcpyRelease({
+    required this.tag,
+    required this.assetName,
+    required this.downloadUrl,
+    this.sha256Url,
+    this.expectedSha256,
+  });
+}
+
+class _AdbDevice {
+  final String serial;
+  final String state;
+  final String model;
+  final bool isUsb;
+
+  const _AdbDevice({
+    required this.serial,
+    required this.state,
+    required this.model,
+    required this.isUsb,
+  });
+
+  bool get isOnline => state == 'device';
+
+  String get stateLabel {
+    switch (state) {
+      case 'device':
+        return '在线';
+      case 'unauthorized':
+        return '未授权（请在手机点允许）';
+      case 'offline':
+        return '离线';
+      default:
+        return state;
+    }
+  }
+
+  String get transportLabel => isUsb ? 'USB' : '无线/模拟器';
+
+  String get displayName =>
+      model.isNotEmpty ? '$model ($serial)' : serial;
+
+  String get asciiWindowTitle {
+    final raw = model.isNotEmpty ? 'scrcpy - $model [$serial]' : 'scrcpy [$serial]';
+    final safe = raw.replaceAll(RegExp(r'[^A-Za-z0-9._ \-\[\]():]'), '_');
+    return safe.isEmpty ? 'scrcpy' : safe;
+  }
+}
+
+class _RunningScrcpySession {
+  final String serial;
+  final String label;
+  final Process process;
+  final List<String> recentLogs = <String>[];
+
+  _RunningScrcpySession({
+    required this.serial,
+    required this.label,
+    required this.process,
+  });
+
+  void addLog(String line) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) return;
+    recentLogs.add(trimmed);
+    if (recentLogs.length > 20) {
+      recentLogs.removeAt(0);
+    }
+  }
+}
+
+class _RemoteConflictInfo {
+  final bool rustdeskActive;
+  final bool externalScrcpyActive;
+
+  const _RemoteConflictInfo({
+    required this.rustdeskActive,
+    required this.externalScrcpyActive,
+  });
 }
 
 class _ScrcpyUsbControlDialog extends StatefulWidget {
@@ -25,15 +123,52 @@ class _ScrcpyUsbControlDialog extends StatefulWidget {
 }
 
 class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
+  static const String _pinnedVersion = 'v5.1';
+  static const String _pinnedAssetName = 'scrcpy-win64-v5.1.zip';
+  static const String _pinnedDownloadUrl =
+      'https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-win64-v5.1.zip';
+  static const String _pinnedSha256Url =
+      'https://github.com/Genymobile/scrcpy/releases/download/v5.1/SHA256SUMS.txt';
+  static const String _pinnedSha256 =
+      'c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4';
+
+  static const List<_MirrorPreset> _chinaMirrors = [
+    _MirrorPreset(
+        'gh-proxy.com', 'gh-proxy.com（大陆加速）', 'https://gh-proxy.com/'),
+    _MirrorPreset(
+        'gh-proxy.org', 'gh-proxy.org（大陆加速）', 'https://gh-proxy.org/'),
+    _MirrorPreset(
+        'hk.gh-proxy.com', 'hk.gh-proxy.com（香港节点）', 'https://hk.gh-proxy.com/'),
+    _MirrorPreset('edgeone.gh-proxy.com', 'edgeone.gh-proxy.com（EdgeOne 节点）',
+        'https://edgeone.gh-proxy.com/'),
+    _MirrorPreset('wget.la', 'wget.la（大陆加速）', 'https://wget.la/'),
+    _MirrorPreset('gh.llkk.cc', 'gh.llkk.cc（大陆加速）', 'https://gh.llkk.cc/'),
+  ];
+
+  // Shared across dialog open/close so we track active scrcpy instances per device serial
+  // and prevent duplicate competing launches on the same phone.
+  static final Map<String, _RunningScrcpySession> _runningSessions =
+      <String, _RunningScrcpySession>{};
+
   final TextEditingController _pathCtrl = TextEditingController();
+  final TextEditingController _customMirrorCtrl = TextEditingController();
+
+  String _selectedMirrorId = 'auto';
   bool _turnScreenOff = true;
   bool _stayAwake = true;
   bool _powerOffOnClose = true;
-  bool _noAudio = false;
+  // Default to no-audio to avoid AudioRecord conflict with active RustDesk sessions and Android < 11 errors.
+  bool _noAudio = true;
 
   bool _busy = false;
+  bool _downloading = false;
+  bool _downloadCancelled = false;
+  double? _downloadProgress;
+  HttpClient? _activeHttpClient;
+
   String _status = '正在检测本地 scrcpy 与 USB 安卓设备...';
-  List<String> _devices = const [];
+  List<_AdbDevice> _devices = const [];
+  String? _selectedSerial;
 
   static String get _defaultInstallDir {
     final localAppData = Platform.environment['LOCALAPPDATA'] ??
@@ -41,6 +176,17 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
         'C:\\';
     return '$localAppData\\RustDesk\\scrcpy';
   }
+
+  _AdbDevice? get _selectedDevice {
+    if (_selectedSerial == null) return null;
+    for (final d in _devices) {
+      if (d.serial == _selectedSerial) return d;
+    }
+    return null;
+  }
+
+  bool get _selectedHasRunningScrcpy =>
+      _selectedSerial != null && _runningSessions.containsKey(_selectedSerial);
 
   @override
   void initState() {
@@ -50,8 +196,21 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
 
   @override
   void dispose() {
+    _downloadCancelled = true;
+    try {
+      _activeHttpClient?.close(force: true);
+    } catch (_) {}
     _pathCtrl.dispose();
+    _customMirrorCtrl.dispose();
     super.dispose();
+  }
+
+  void _setStatus(String message, {double? progress}) {
+    if (!mounted) return;
+    setState(() {
+      _status = message;
+      _downloadProgress = progress;
+    });
   }
 
   Future<String?> _findScrcpyExe() async {
@@ -130,9 +289,56 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
     return null;
   }
 
+  List<_AdbDevice> _parseAdbDevicesLong(String stdoutText) {
+    final parsed = <_AdbDevice>[];
+    final seen = <String>{};
+    for (final rawLine in stdoutText.split(RegExp(r'\r?\n'))) {
+      final line = rawLine.trim();
+      if (line.isEmpty ||
+          line.startsWith('List of devices') ||
+          line.startsWith('* daemon')) {
+        continue;
+      }
+      final parts = line.split(RegExp(r'\s+'));
+      if (parts.length < 2) continue;
+      final serial = parts[0];
+      if (!seen.add(serial)) continue;
+      final state = parts[1];
+      String model = '';
+      for (final token in parts.skip(2)) {
+        if (token.startsWith('model:')) {
+          model = token.substring(6).replaceAll('_', ' ');
+          break;
+        }
+      }
+      final isUsb = !serial.contains(':') && !serial.startsWith('emulator-');
+      parsed.add(_AdbDevice(
+        serial: serial,
+        state: state,
+        model: model,
+        isUsb: isUsb,
+      ));
+    }
+    return parsed;
+  }
+
+  String? _pickDefaultSerial(List<_AdbDevice> devices, String? current) {
+    if (current != null && devices.any((d) => d.serial == current)) {
+      return current;
+    }
+    for (final d in devices) {
+      if (d.isOnline && d.isUsb) return d.serial;
+    }
+    for (final d in devices) {
+      if (d.isOnline) return d.serial;
+    }
+    return devices.isNotEmpty ? devices.first.serial : null;
+  }
+
   Future<void> _detectEnvironment() async {
     setState(() {
       _busy = true;
+      _downloadProgress = null;
       _status = '正在检测本地 scrcpy 与 USB 设备...';
     });
     final found = await _findScrcpyExe();
@@ -145,108 +351,608 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
   Future<void> _refreshDevices([String? knownScrcpy]) async {
     final scrcpy = knownScrcpy ?? await _findScrcpyExe();
     final adb = _findAdbExe(scrcpy);
-    final devices = <String>[];
+    List<_AdbDevice> devices = const [];
     String msg;
 
     if (scrcpy == null) {
-      msg = '未检测到 scrcpy.exe，可点击下方「自动下载官方 scrcpy」一键安装，或手动填写路径。';
+      msg = '未检测到 scrcpy.exe，可选择下载源后点击「自动下载官方 scrcpy」（默认启用中国大陆加速镜像 + SHA-256 校验）。';
     } else if (adb == null) {
       msg = '已找到 scrcpy，但同目录未发现 adb.exe。';
     } else {
       try {
         final res = await Process.run(
           adb,
-          ['devices'],
+          ['devices', '-l'],
           workingDirectory: File(adb).parent.path,
-        );
-        final lines = res.stdout.toString().split(RegExp(r'\r?\n'));
-        for (final line in lines.skip(1)) {
-          final trimmed = line.trim();
-          if (trimmed.isNotEmpty && trimmed.contains('\t')) {
-            devices.add(trimmed);
-          }
-        }
+          stdoutEncoding: const Utf8Codec(allowMalformed: true),
+          stderrEncoding: const Utf8Codec(allowMalformed: true),
+        ).timeout(const Duration(seconds: 6));
+        devices = _parseAdbDevicesLong(res.stdout.toString());
+        final onlineCount = devices.where((d) => d.isOnline).length;
         if (devices.isEmpty) {
-          msg = 'scrcpy 已就绪，但未检测到 USB 安卓设备（请确认数据线已插稳并开启 USB 调试）。';
+          msg = 'scrcpy 已就绪，但未检测到 USB/ADB 安卓设备（请确认数据线已插稳并开启 USB 调试）。';
+        } else if (onlineCount == 0) {
+          msg = '检测到 ${devices.length} 台设备但均未就绪（请在手机屏幕确认「始终允许 USB 调试」后点右侧刷新）。';
+        } else if (devices.length == 1) {
+          msg = '已就绪：检测到 1 台在线设备（${devices.first.displayName}）。';
         } else {
-          msg = '已就绪，检测到 ${devices.length} 台 USB 设备。';
+          msg =
+              '已就绪：检测到 ${devices.length} 台 ADB 设备（$onlineCount 台在线），请在下方选择目标设备（所有命令自动加 -s 精准隔离，互不干扰）。';
         }
       } catch (e) {
         msg = 'ADB 检测异常：$e';
       }
     }
 
+    final nextSerial = _pickDefaultSerial(devices, _selectedSerial);
     if (!mounted) return;
     setState(() {
       _busy = false;
+      _downloading = false;
+      _downloadProgress = null;
       _devices = devices;
+      _selectedSerial = nextSerial;
       _status = msg;
     });
+  }
+
+  Future<_RemoteConflictInfo> _inspectDeviceConflicts(
+    String adb,
+    String serial,
+  ) async {
+    try {
+      final res = await Process.run(
+        adb,
+        [
+          '-s',
+          serial,
+          'shell',
+          '(ps -A 2>/dev/null || ps 2>/dev/null) | grep -E "scrcpy|display_power"; echo "===MP==="; dumpsys media_projection 2>/dev/null | grep -i flutter_hbb',
+        ],
+        workingDirectory: File(adb).parent.path,
+        stdoutEncoding: const Utf8Codec(allowMalformed: true),
+        stderrEncoding: const Utf8Codec(allowMalformed: true),
+      ).timeout(const Duration(seconds: 3));
+
+      final text = res.stdout.toString();
+      final sections = text.split('===MP===');
+      final psOut = sections.isNotEmpty ? sections[0].toLowerCase() : '';
+      final mpOut = sections.length > 1 ? sections[1].toLowerCase() : '';
+
+      final rustdeskActive = psOut.contains('display_power') ||
+          mpOut.contains('com.carriez.flutter_hbb') ||
+          mpOut.contains('flutter_hbb');
+      final externalScrcpyActive = psOut.contains('scrcpy');
+
+      return _RemoteConflictInfo(
+        rustdeskActive: rustdeskActive,
+        externalScrcpyActive: externalScrcpyActive,
+      );
+    } catch (_) {
+      return const _RemoteConflictInfo(
+        rustdeskActive: false,
+        externalScrcpyActive: false,
+      );
+    }
+  }
+
+  Future<String?> _askRustDeskConflictResolution(_AdbDevice device) async {
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: const [
+            Icon(Icons.warning_amber_rounded, color: Colors.orange),
+            SizedBox(width: 8),
+            Expanded(child: Text('检测到该设备正在 RustDesk 远控/真熄屏中')),
+          ],
+        ),
+        content: SizedBox(
+          width: 460,
+          child: Text(
+            '目标设备 ${device.displayName} 当前已处于 RustDesk 录屏或 Shizuku 自动真熄屏状态。\n\n'
+            '如果此时以「物理真熄屏 (-S)」或「关窗自动锁屏」模式叠加启动 scrcpy，两套熄屏控制器会互相抢占屏幕电源（关闭 scrcpy 时还可能误锁屏踢断当前 RustDesk 连接）。\n\n'
+            '建议直接保持当前 RustDesk 自动真熄屏，或使用「安全兼容模式」仅做 USB 投屏（不抢占熄屏与锁屏）。',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop('cancel'),
+            child: const Text('取消（推荐）'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.of(ctx).pop('safe'),
+            child: const Text('安全兼容模式启动'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop('force'),
+            child: const Text('强制按原参数启动'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<bool> _askExternalScrcpyConflict(_AdbDevice device) async {
+    final res = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('检测到该设备已存在运行中的 scrcpy'),
+        content: Text(
+          '设备 ${device.displayName} 上似乎已有外部 scrcpy-server 在运行。重复启动可能导致双路抢占画面闪退或熄屏状态异常，是否仍要继续启动？',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('仍要启动'),
+          ),
+        ],
+      ),
+    );
+    return res == true;
+  }
+
+  String _normalizeMirrorPrefix(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    return trimmed.endsWith('/') ? trimmed : '$trimmed/';
+  }
+
+  List<_MirrorPreset> _buildMirrorChain() {
+    if (_selectedMirrorId == 'auto') {
+      return [
+        ..._chinaMirrors,
+        const _MirrorPreset('direct', 'GitHub 官方直连', ''),
+      ];
+    }
+    if (_selectedMirrorId == 'direct') {
+      return const [_MirrorPreset('direct', 'GitHub 官方直连', '')];
+    }
+    if (_selectedMirrorId == 'custom') {
+      final prefix = _normalizeMirrorPrefix(_customMirrorCtrl.text);
+      if (prefix.isNotEmpty) {
+        return [
+          _MirrorPreset('custom', '自定义镜像', prefix),
+          ..._chinaMirrors,
+          const _MirrorPreset('direct', 'GitHub 官方直连', ''),
+        ];
+      }
+      return [
+        ..._chinaMirrors,
+        const _MirrorPreset('direct', 'GitHub 官方直连', ''),
+      ];
+    }
+    final picked = _chinaMirrors.firstWhere(
+      (m) => m.id == _selectedMirrorId,
+      orElse: () => _chinaMirrors.first,
+    );
+    return [
+      picked,
+      ..._chinaMirrors.where((m) => m.id != picked.id),
+      const _MirrorPreset('direct', 'GitHub 官方直连', ''),
+    ];
+  }
+
+  String _applyMirror(String prefix, String targetUrl) {
+    if (prefix.isEmpty) return targetUrl;
+    return '$prefix$targetUrl';
+  }
+
+  HttpClient _newHttpClient(Duration connectTimeout) {
+    final client = HttpClient()
+      ..connectionTimeout = connectTimeout
+      ..userAgent = 'RustDesk-Unattended';
+    client.findProxy = HttpClient.findProxyFromEnvironment;
+    return client;
+  }
+
+  Future<_ResolvedScrcpyRelease> _resolveLatestRelease() async {
+    const pinned = _ResolvedScrcpyRelease(
+      tag: _pinnedVersion,
+      assetName: _pinnedAssetName,
+      downloadUrl: _pinnedDownloadUrl,
+      sha256Url: _pinnedSha256Url,
+      expectedSha256: _pinnedSha256,
+    );
+
+    final client = _newHttpClient(const Duration(seconds: 4));
+    _activeHttpClient = client;
+    try {
+      final req = await client
+          .getUrl(Uri.parse(
+              'https://api.github.com/repos/Genymobile/scrcpy/releases/latest'))
+          .timeout(const Duration(seconds: 5));
+      req.headers.set('Accept', 'application/vnd.github+json');
+      final resp = await req.close().timeout(const Duration(seconds: 5));
+      if (resp.statusCode != 200) return pinned;
+
+      final body = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 5));
+      final Map<String, dynamic> data =
+          jsonDecode(body) as Map<String, dynamic>;
+      final tag = (data['tag_name'] as String?) ?? _pinnedVersion;
+      final assets = (data['assets'] as List<dynamic>? ?? const []);
+
+      Map<String, dynamic>? zipAsset;
+      Map<String, dynamic>? shaAsset;
+      for (final item in assets) {
+        if (item is Map<String, dynamic>) {
+          final name = (item['name'] as String?) ?? '';
+          if (zipAsset == null &&
+              name.startsWith('scrcpy-win64-') &&
+              name.endsWith('.zip')) {
+            zipAsset = item;
+          } else if (name == 'SHA256SUMS.txt') {
+            shaAsset = item;
+          }
+        }
+      }
+      if (zipAsset == null) return pinned;
+
+      final assetName = zipAsset['name'] as String;
+      final downloadUrl = zipAsset['browser_download_url'] as String;
+      final sha256Url = shaAsset?['browser_download_url'] as String?;
+
+      return _ResolvedScrcpyRelease(
+        tag: tag,
+        assetName: assetName,
+        downloadUrl: downloadUrl,
+        sha256Url: sha256Url,
+        expectedSha256: assetName == _pinnedAssetName ? _pinnedSha256 : null,
+      );
+    } catch (_) {
+      return pinned;
+    } finally {
+      client.close(force: true);
+      if (identical(_activeHttpClient, client)) {
+        _activeHttpClient = null;
+      }
+    }
+  }
+
+  Future<String?> _fetchExpectedSha256(
+    _ResolvedScrcpyRelease release,
+    List<_MirrorPreset> mirrors,
+  ) async {
+    if (release.expectedSha256 != null && release.expectedSha256!.isNotEmpty) {
+      return release.expectedSha256!.toLowerCase();
+    }
+    final shaUrl = release.sha256Url;
+    if (shaUrl == null || shaUrl.isEmpty) return null;
+
+    for (final mirror in mirrors) {
+      if (_downloadCancelled) return null;
+      final client = _newHttpClient(const Duration(seconds: 6));
+      _activeHttpClient = client;
+      try {
+        final req = await client
+            .getUrl(Uri.parse(_applyMirror(mirror.prefix, shaUrl)))
+            .timeout(const Duration(seconds: 8));
+        req.followRedirects = true;
+        req.maxRedirects = 5;
+        final resp = await req.close().timeout(const Duration(seconds: 8));
+        if (resp.statusCode != 200) continue;
+        final text = await resp
+            .transform(utf8.decoder)
+            .join()
+            .timeout(const Duration(seconds: 8));
+        for (final line in text.split(RegExp(r'\r?\n'))) {
+          final m =
+              RegExp(r'^([0-9a-fA-F]{64})\s+\*?(.+)$').firstMatch(line.trim());
+          if (m != null && m.group(2)?.trim() == release.assetName) {
+            return m.group(1)!.toLowerCase();
+          }
+        }
+      } catch (_) {
+        continue;
+      } finally {
+        client.close(force: true);
+        if (identical(_activeHttpClient, client)) {
+          _activeHttpClient = null;
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<void> _downloadFileViaHttp(
+    String url,
+    File destFile,
+    String sourceLabel,
+    String assetName,
+  ) async {
+    final client = _newHttpClient(const Duration(seconds: 8));
+    _activeHttpClient = client;
+    IOSink? sink;
+    try {
+      final req = await client
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 10));
+      req.followRedirects = true;
+      req.maxRedirects = 5;
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      if (resp.statusCode != 200) {
+        throw HttpException('HTTP ${resp.statusCode}');
+      }
+
+      final total = resp.contentLength;
+      if (destFile.existsSync()) {
+        try {
+          destFile.deleteSync();
+        } catch (_) {}
+      }
+      sink = destFile.openWrite();
+
+      int received = 0;
+      bool checkedHeader = false;
+      int lastUiMs = 0;
+
+      await for (final chunk in resp.timeout(const Duration(seconds: 15))) {
+        if (_downloadCancelled) {
+          throw StateError('USER_CANCELLED');
+        }
+        if (!checkedHeader && chunk.isNotEmpty) {
+          if (chunk.length < 2 || chunk[0] != 0x50 || chunk[1] != 0x4B) {
+            throw const FormatException('返回内容不是有效 ZIP 压缩包（疑似镜像限流或错误页）');
+          }
+          checkedHeader = true;
+        }
+        sink.add(chunk);
+        received += chunk.length;
+
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - lastUiMs >= 150) {
+          lastUiMs = nowMs;
+          final mb = (received / (1024 * 1024)).toStringAsFixed(1);
+          if (total > 0) {
+            final totalMb = (total / (1024 * 1024)).toStringAsFixed(1);
+            final ratio = (received / total).clamp(0.0, 1.0);
+            final pct = (ratio * 100).toStringAsFixed(0);
+            _setStatus(
+              '正在通过 [$sourceLabel] 下载 $assetName ($mb / $totalMb MB · $pct%)...',
+              progress: ratio,
+            );
+          } else {
+            _setStatus(
+              '正在通过 [$sourceLabel] 下载 $assetName ($mb MB)...',
+              progress: null,
+            );
+          }
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      if (received < 1024 * 1024) {
+        throw FormatException('下载体积异常（仅 $received 字节），已丢弃');
+      }
+    } finally {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      client.close(force: true);
+      if (identical(_activeHttpClient, client)) {
+        _activeHttpClient = null;
+      }
+    }
+  }
+
+  Future<String> _computeSha256(String filePath) async {
+    final escaped = filePath.replaceAll("'", "''");
+    final res = await Process.run(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        "(Get-FileHash -Algorithm SHA256 -Path '$escaped').Hash.ToLowerInvariant()",
+      ],
+    );
+    if (res.exitCode != 0) {
+      throw StateError('计算 SHA-256 失败：${res.stderr}');
+    }
+    return res.stdout.toString().trim().toLowerCase();
+  }
+
+  Future<void> _extractZipToInstallDir(
+      String zipPath, String installDir) async {
+    final escapedZip = zipPath.replaceAll("'", "''");
+    final escapedDest = installDir.replaceAll("'", "''");
+    final script = '''
+\$ErrorActionPreference = 'Stop'
+\$zip = '$escapedZip'
+\$dest = '$escapedDest'
+\$tmpExtract = Join-Path \$env:TEMP 'rustdesk_scrcpy_extract'
+if (Test-Path \$tmpExtract) { Remove-Item \$tmpExtract -Recurse -Force }
+Expand-Archive -Path \$zip -DestinationPath \$tmpExtract -Force
+\$inner = Get-ChildItem -Path \$tmpExtract -Directory | Select-Object -First 1
+New-Item -ItemType Directory -Path \$dest -Force | Out-Null
+\$srcDir = if (\$inner) { \$inner.FullName } else { \$tmpExtract }
+Copy-Item -Path (Join-Path \$srcDir '*') -Destination \$dest -Recurse -Force
+Remove-Item \$zip -Force -ErrorAction SilentlyContinue
+Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+''';
+    final res = await Process.run(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
+    );
+    if (res.exitCode != 0) {
+      final err = res.stderr.toString().trim().isNotEmpty
+          ? res.stderr.toString().trim()
+          : res.stdout.toString().trim();
+      throw StateError('解压 scrcpy 失败：$err');
+    }
+  }
+
+  void _cancelDownload() {
+    _downloadCancelled = true;
+    try {
+      _activeHttpClient?.close(force: true);
+    } catch (_) {}
+    _setStatus('正在取消下载...');
+  }
+
+  Future<void> _openMirrorBrowserDownload() async {
+    final mirrors = _buildMirrorChain();
+    final url = _applyMirror(mirrors.first.prefix, _pinnedDownloadUrl);
+    await launchUrlString(url);
   }
 
   Future<void> _downloadOfficialScrcpy() async {
     setState(() {
       _busy = true;
-      _status = '正在从 GitHub (Genymobile/scrcpy) 下载最新官方 Win64 包，请稍候...';
+      _downloading = true;
+      _downloadCancelled = false;
+      _downloadProgress = null;
+      _status = '正在获取 scrcpy 官方版本信息（5 秒超时自动回退内置 $_pinnedVersion）...';
     });
 
     final installDir = _defaultInstallDir;
-    final script = '''
-\$ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-\$dest = '${installDir.replaceAll("'", "''")}'
-\$tmpZip = Join-Path \$env:TEMP 'rustdesk_scrcpy_win64.zip'
-\$tmpExtract = Join-Path \$env:TEMP 'rustdesk_scrcpy_extract'
-\$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/Genymobile/scrcpy/releases/latest' -Headers @{'User-Agent'='RustDesk-Custom'}
-\$asset = \$rel.assets | Where-Object { \$_.name -like 'scrcpy-win64-*.zip' } | Select-Object -First 1
-if (-not \$asset) { throw 'No scrcpy-win64 zip found in latest release.' }
-Invoke-WebRequest -Uri \$asset.browser_download_url -OutFile \$tmpZip -UseBasicParsing
-if (Test-Path \$tmpExtract) { Remove-Item \$tmpExtract -Recurse -Force }
-Expand-Archive -Path \$tmpZip -DestinationPath \$tmpExtract -Force
-\$inner = Get-ChildItem -Path \$tmpExtract -Directory | Select-Object -First 1
-New-Item -ItemType Directory -Path \$dest -Force | Out-Null
-\$srcDir = if (\$inner) { \$inner.FullName } else { \$tmpExtract }
-Copy-Item -Path (Join-Path \$srcDir '*') -Destination \$dest -Recurse -Force
-Remove-Item \$tmpZip -Force -ErrorAction SilentlyContinue
-Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
-Write-Output (Join-Path \$dest 'scrcpy.exe')
-''';
+    final tempDir = Platform.environment['TEMP'] ??
+        Platform.environment['TMP'] ??
+        Directory.systemTemp.path;
+    final tmpZip = File('$tempDir\\rustdesk_scrcpy_win64.zip');
+    final mirrors = _buildMirrorChain();
 
     try {
-      final res = await Process.run(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
-      );
-      if (res.exitCode == 0) {
-        final exePath = '$installDir\\scrcpy.exe';
-        if (File(exePath).existsSync()) {
-          _pathCtrl.text = exePath;
-          await _refreshDevices(exePath);
-          if (mounted) {
-            setState(() {
-              _status = '官方 scrcpy 下载安装成功：$exePath';
-            });
-          }
+      var release = await _resolveLatestRelease();
+      if (_downloadCancelled) {
+        _finishDownload('已取消下载。');
+        return;
+      }
+
+      String? expectedSha256 = await _fetchExpectedSha256(release, mirrors);
+      if (_downloadCancelled) {
+        _finishDownload('已取消下载。');
+        return;
+      }
+
+      if (expectedSha256 == null) {
+        release = const _ResolvedScrcpyRelease(
+          tag: _pinnedVersion,
+          assetName: _pinnedAssetName,
+          downloadUrl: _pinnedDownloadUrl,
+          sha256Url: _pinnedSha256Url,
+          expectedSha256: _pinnedSha256,
+        );
+        expectedSha256 = _pinnedSha256;
+      }
+
+      final errors = <String>[];
+      String? succeededMirror;
+
+      for (int i = 0; i < mirrors.length; i++) {
+        if (_downloadCancelled) {
+          _finishDownload('已取消下载。');
           return;
         }
+        final mirror = mirrors[i];
+        final url = _applyMirror(mirror.prefix, release.downloadUrl);
+        _setStatus(
+          '正在尝试线路 (${i + 1}/${mirrors.length})：[${mirror.id}] 下载 ${release.assetName}...',
+          progress: null,
+        );
+        try {
+          await _downloadFileViaHttp(url, tmpZip, mirror.id, release.assetName);
+          if (_downloadCancelled) {
+            _finishDownload('已取消下载。');
+            return;
+          }
+          _setStatus('下载完成，正在核验官方 SHA-256 完整性校验码...', progress: 1.0);
+          final actualSha = await _computeSha256(tmpZip.path);
+          if (actualSha != expectedSha256) {
+            try {
+              tmpZip.deleteSync();
+            } catch (_) {}
+            throw FormatException(
+              'SHA-256 不匹配（期望 ${expectedSha256.substring(0, 12)}...，实得 ${actualSha.substring(0, 12)}...）',
+            );
+          }
+          succeededMirror = mirror.id;
+          break;
+        } catch (e) {
+          if (_downloadCancelled || e.toString().contains('USER_CANCELLED')) {
+            _finishDownload('已取消下载。');
+            return;
+          }
+          errors.add('${mirror.id}: $e');
+        }
       }
-      final err = (res.stderr.toString().trim().isNotEmpty
-              ? res.stderr.toString().trim()
-              : res.stdout.toString().trim());
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _status = '自动下载失败（可点击下方手动打开 Releases 下载后放入 $installDir）：\n$err';
-        });
+
+      if (succeededMirror == null) {
+        _finishDownload(
+          '所有下载线路均失败（可点击「镜像浏览器直下」手动下载后解压至 $installDir）：\n${errors.take(3).join('\n')}',
+        );
+        return;
       }
+
+      _setStatus('SHA-256 校验通过！正在解压安装至 $installDir...', progress: null);
+      await _extractZipToInstallDir(tmpZip.path, installDir);
+
+      final exePath = '$installDir\\scrcpy.exe';
+      if (File(exePath).existsSync()) {
+        _pathCtrl.text = exePath;
+        await _refreshDevices(exePath);
+        if (mounted) {
+          setState(() {
+            _status =
+                '✅ 官方 scrcpy ${release.tag} 下载并校验安装成功（线路：$succeededMirror）：\n$exePath';
+          });
+        }
+        return;
+      }
+      _finishDownload('解压完成但未找到 $exePath，请手动检查目录。');
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _status = '自动下载异常：$e';
-        });
-      }
+      _finishDownload('自动下载异常：$e');
+    } finally {
+      try {
+        if (tmpZip.existsSync()) tmpZip.deleteSync();
+      } catch (_) {}
     }
+  }
+
+  void _finishDownload(String message) {
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _downloading = false;
+      _downloadProgress = null;
+      _status = message;
+    });
+  }
+
+  void _stopSessionForSerial(String serial) {
+    final session = _runningSessions.remove(serial);
+    if (session != null) {
+      try {
+        session.process.kill();
+      } catch (_) {}
+      setState(() {
+        _status = '已停止设备 ${session.label} 的 scrcpy 真熄屏操控。';
+      });
+    }
+  }
+
+  void _stopAllSessions() {
+    final count = _runningSessions.length;
+    for (final session in _runningSessions.values.toList()) {
+      try {
+        session.process.kill();
+      } catch (_) {}
+    }
+    _runningSessions.clear();
+    setState(() {
+      _status = '已停止全部 $count 台设备的 scrcpy 进程。';
+    });
   }
 
   Future<void> _launchScrcpy() async {
@@ -258,33 +964,153 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
       return;
     }
 
+    final device = _selectedDevice;
+    if (device == null) {
+      setState(() {
+        _status = '未检测到目标 ADB 设备，请插稳数据线并点击右上角刷新按钮。';
+      });
+      return;
+    }
+    if (!device.isOnline) {
+      setState(() {
+        _status =
+            '目标设备 ${device.displayName} 状态为「${device.stateLabel}」，无法启动；请先授权 USB 调试或重新插拔数据线后刷新。';
+      });
+      return;
+    }
+
+    // Prevent duplicate competing scrcpy launch on the same device
+    if (_runningSessions.containsKey(device.serial)) {
+      _stopSessionForSerial(device.serial);
+      return;
+    }
+
+    var effectiveTurnScreenOff = _turnScreenOff;
+    var effectiveStayAwake = _stayAwake;
+    var effectivePowerOffOnClose = _powerOffOnClose;
+    var effectiveNoAudio = _noAudio;
+
+    final adb = _findAdbExe(scrcpy);
+    if (adb != null) {
+      setState(() {
+        _busy = true;
+        _downloadProgress = null;
+        _status = '正在检查设备 ${device.displayName} 是否存在运行中的远控或熄屏冲突...';
+      });
+      final conflict = await _inspectDeviceConflicts(adb, device.serial);
+      if (!mounted) return;
+
+      if (conflict.rustdeskActive &&
+          (effectiveTurnScreenOff ||
+              effectivePowerOffOnClose ||
+              !effectiveNoAudio)) {
+        setState(() => _busy = false);
+        final decision = await _askRustDeskConflictResolution(device);
+        if (!mounted || decision == null || decision == 'cancel') {
+          setState(() {
+            _status = '已取消启动，保持设备 ${device.displayName} 当前 RustDesk 远控与自动真熄屏状态。';
+          });
+          return;
+        }
+        if (decision == 'safe') {
+          effectiveTurnScreenOff = false;
+          effectivePowerOffOnClose = false;
+          effectiveNoAudio = true;
+        }
+      } else if (conflict.externalScrcpyActive) {
+        setState(() => _busy = false);
+        final proceed = await _askExternalScrcpyConflict(device);
+        if (!mounted || !proceed) {
+          setState(() {
+            _status = '已取消重复启动，避免与手机上已运行的 scrcpy 冲突。';
+          });
+          return;
+        }
+      }
+    }
+
     final args = <String>[
-      if (_turnScreenOff) '--turn-screen-off',
-      if (_stayAwake) '--stay-awake',
-      if (_powerOffOnClose) '--power-off-on-close',
-      if (_noAudio) '--no-audio',
-      '--window-title=USB Android 物理熄屏控制台 (scrcpy)',
+      '-s',
+      device.serial,
+      if (effectiveTurnScreenOff) '--turn-screen-off',
+      if (effectiveStayAwake) '--stay-awake',
+      if (effectivePowerOffOnClose) '--power-off-on-close',
+      if (effectiveNoAudio) '--no-audio',
+      '--window-title=${device.asciiWindowTitle}',
     ];
 
     setState(() {
       _busy = true;
-      _status = '正在启动 scrcpy (${args.join(' ')})...';
+      _downloadProgress = null;
+      _status = '正在为 ${device.displayName} 启动 scrcpy (${args.join(' ')})...';
     });
 
     try {
-      await Process.start(
+      final proc = await Process.start(
         scrcpy,
         args,
         workingDirectory: File(scrcpy).parent.path,
-        mode: ProcessStartMode.detached,
+        mode: ProcessStartMode.normal,
+        runInShell: false,
       );
-      if (mounted) {
+      final session = _RunningScrcpySession(
+        serial: device.serial,
+        label: device.displayName,
+        process: proc,
+      );
+      _runningSessions[device.serial] = session;
+
+      proc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(session.addLog);
+      proc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(session.addLog);
+
+      final earlyExit = Completer<int?>();
+      proc.exitCode.then((code) {
+        if (identical(_runningSessions[device.serial], session)) {
+          _runningSessions.remove(device.serial);
+        }
+        if (!earlyExit.isCompleted) {
+          earlyExit.complete(code);
+        } else if (mounted) {
+          setState(() {
+            _status = '设备 ${device.displayName} 的 scrcpy 窗口已关闭（退出码 $code）。';
+          });
+        }
+      });
+
+      final exitCode = await Future.any<int?>([
+        earlyExit.future,
+        Future<int?>.delayed(const Duration(milliseconds: 1200), () => null),
+      ]);
+
+      if (!mounted) return;
+      if (exitCode != null) {
+        final logs = session.recentLogs.isNotEmpty
+            ? session.recentLogs.reversed.take(5).toList().reversed.join('\n')
+            : '（无日志输出，请检查 USB 调试授权或勾选「静音 (--no-audio)」重试）';
         setState(() {
           _busy = false;
-          _status = '已拉起 scrcpy！若手机未弹出画面，请确认手机端已点「始终允许 USB 调试」。';
+          _status =
+              '⚠️ scrcpy 启动后立即退出（退出码 $exitCode）：\n$logs';
         });
+        return;
       }
+
+      final modeNote = !effectiveTurnScreenOff
+          ? '（安全兼容模式，未抢占 RustDesk 真熄屏）'
+          : '（物理真熄屏已启用）';
+      setState(() {
+        _busy = false;
+        _status =
+            '✅ 已为 ${device.displayName} 启动 scrcpy $modeNote！关闭窗口或再次点击下方按钮即可停止。';
+      });
     } catch (e) {
+      _runningSessions.remove(device.serial);
       if (mounted) {
         setState(() {
           _busy = false;
@@ -303,33 +1129,48 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
       });
       return;
     }
+    final device = _selectedDevice;
+    if (device == null) {
+      setState(() {
+        _status = '未检测到目标 ADB 设备，请先插稳数据线并点右上角刷新。';
+      });
+      return;
+    }
+    if (!device.isOnline) {
+      setState(() {
+        _status =
+            '目标设备 ${device.displayName} 状态为「${device.stateLabel}」，请先在手机确认允许 USB 调试后刷新。';
+      });
+      return;
+    }
+
     setState(() {
       _busy = true;
-      _status = '正在执行：$label ...';
+      _downloadProgress = null;
+      _status = '正在对 ${device.displayName} 执行：$label ...';
     });
     try {
       final res = await Process.run(
         adb,
-        adbArgs,
+        ['-s', device.serial, ...adbArgs],
         workingDirectory: File(adb).parent.path,
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      );
-      final out =
-          '${res.stdout ?? ''}\n${res.stderr ?? ''}'.trim();
+        stdoutEncoding: const Utf8Codec(allowMalformed: true),
+        stderrEncoding: const Utf8Codec(allowMalformed: true),
+      ).timeout(const Duration(seconds: 15));
+      final out = '${res.stdout ?? ''}\n${res.stderr ?? ''}'.trim();
       if (mounted) {
         setState(() {
           _busy = false;
           _status = res.exitCode == 0
-              ? '✅ $label 成功${out.isNotEmpty ? '：\n$out' : '！'}'
-              : '⚠️ $label 返回码 ${res.exitCode}：\n$out';
+              ? '✅ [${device.displayName}] $label 成功${out.isNotEmpty ? '：\n$out' : '！'}'
+              : '⚠️ [${device.displayName}] $label 返回码 ${res.exitCode}：\n$out';
         });
       }
     } catch (e) {
       if (mounted) {
         setState(() {
           _busy = false;
-          _status = '$label 执行失败：$e';
+          _status = '[${device.displayName}] $label 执行失败：$e';
         });
       }
     }
@@ -338,6 +1179,10 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final selected = _selectedDevice;
+    final isRunningSelected = _selectedHasRunningScrcpy;
+    final totalRunning = _runningSessions.length;
+
     return AlertDialog(
       title: Row(
         children: const [
@@ -347,14 +1192,14 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
         ],
       ),
       content: SizedBox(
-        width: 520,
+        width: 560,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '针对 USB 常连本机的备用 Android 手机：直接调用官方 scrcpy 关闭物理屏幕与触摸屏供电（远端画面 60fps 正常操控），关闭窗口自动锁屏。',
+                '针对 USB 常连本机的备用 Android 手机：直接调用官方 scrcpy 关闭物理屏幕与触摸屏供电（支持多台手机按序列号独立操控，自动检测与正在进行的 RustDesk 远控/真熄屏冲突）。',
                 style: theme.textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
@@ -372,12 +1217,87 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
                   ),
                   const SizedBox(width: 8),
                   IconButton(
-                    tooltip: '刷新检测',
+                    tooltip: '刷新检测 scrcpy 与 ADB 设备列表',
                     onPressed: _busy ? null : _detectEnvironment,
                     icon: const Icon(Icons.refresh),
                   ),
                 ],
               ),
+              const SizedBox(height: 10),
+              if (_devices.isNotEmpty) ...[
+                DropdownButtonFormField<String>(
+                  value: _selectedSerial,
+                  isExpanded: true,
+                  decoration: InputDecoration(
+                    labelText:
+                        '目标安卓设备（已检测到 ${_devices.length} 台，命令自动绑定 -s 隔离）',
+                    isDense: true,
+                    border: const OutlineInputBorder(),
+                  ),
+                  items: [
+                    for (final d in _devices)
+                      DropdownMenuItem(
+                        value: d.serial,
+                        child: Text(
+                          '${d.displayName} · [${d.transportLabel}] ${d.stateLabel}${_runningSessions.containsKey(d.serial) ? ' · ▶ 运行中' : ''}',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (v) {
+                          if (v != null) {
+                            setState(() => _selectedSerial = v);
+                          }
+                        },
+                ),
+                const SizedBox(height: 10),
+              ],
+              DropdownButtonFormField<String>(
+                value: _selectedMirrorId,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: '下载镜像源（自动校验官方 SHA-256，支持大陆高速直连）',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  const DropdownMenuItem(
+                    value: 'auto',
+                    child: Text('自动优选（中国大陆加速镜像优先 + 故障自动切换）'),
+                  ),
+                  for (final m in _chinaMirrors)
+                    DropdownMenuItem(value: m.id, child: Text(m.label)),
+                  const DropdownMenuItem(
+                    value: 'direct',
+                    child: Text('GitHub 官方直连（需代理 / 海外网络）'),
+                  ),
+                  const DropdownMenuItem(
+                    value: 'custom',
+                    child: Text('自定义镜像前缀（如自建 gh-proxy）'),
+                  ),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (v) {
+                        if (v != null) {
+                          setState(() => _selectedMirrorId = v);
+                        }
+                      },
+              ),
+              if (_selectedMirrorId == 'custom') ...[
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _customMirrorCtrl,
+                  enabled: !_busy,
+                  decoration: const InputDecoration(
+                    labelText: '自定义镜像前缀（例如 https://your-mirror.example.com/）',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
               const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
@@ -388,11 +1308,22 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
                     icon: const Icon(Icons.download, size: 16),
                     label: const Text('自动下载官方 scrcpy'),
                   ),
+                  if (_downloading)
+                    OutlinedButton.icon(
+                      onPressed: _cancelDownload,
+                      icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                      label: const Text('取消下载'),
+                    ),
+                  TextButton.icon(
+                    onPressed: _openMirrorBrowserDownload,
+                    icon: const Icon(Icons.cloud_download_outlined, size: 16),
+                    label: const Text('镜像浏览器直下'),
+                  ),
                   TextButton.icon(
                     onPressed: () => launchUrlString(
                         'https://github.com/Genymobile/scrcpy/releases'),
                     icon: const Icon(Icons.open_in_new, size: 16),
-                    label: const Text('手动打开 Releases'),
+                    label: const Text('官方 Releases'),
                   ),
                 ],
               ),
@@ -440,9 +1371,9 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
                       Checkbox(
                         value: _noAudio,
                         onChanged: (v) =>
-                            setState(() => _noAudio = v ?? false),
+                            setState(() => _noAudio = v ?? true),
                       ),
-                      const Text('静音 (--no-audio)'),
+                      const Text('静音 (--no-audio，防冲突)'),
                     ],
                   ),
                 ],
@@ -453,7 +1384,7 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
                 runSpacing: 8,
                 children: [
                   OutlinedButton.icon(
-                    onPressed: _busy
+                    onPressed: (_busy || selected == null || !selected.isOnline)
                         ? null
                         : () => _runAdbHelper(
                               '授予 RustDesk 永久录屏权限',
@@ -470,7 +1401,7 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
                     label: const Text('一键授权 RustDesk 永久录屏'),
                   ),
                   OutlinedButton.icon(
-                    onPressed: _busy
+                    onPressed: (_busy || selected == null || !selected.isOnline)
                         ? null
                         : () => _runAdbHelper(
                               'USB 激活手机 Shizuku 服务',
@@ -497,15 +1428,18 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     if (_busy)
-                      const Padding(
-                        padding: EdgeInsets.only(bottom: 6),
-                        child: LinearProgressIndicator(minHeight: 2),
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: LinearProgressIndicator(
+                          minHeight: 3,
+                          value: _downloadProgress,
+                        ),
                       ),
                     Text(_status, style: theme.textTheme.bodySmall),
-                    if (_devices.isNotEmpty) ...[
+                    if (totalRunning > 0) ...[
                       const SizedBox(height: 4),
                       Text(
-                        '在线 USB 设备：${_devices.join('  |  ')}',
+                        '当前活跃 scrcpy 会话 ($totalRunning)：${_runningSessions.values.map((s) => s.label).join('  |  ')}',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: Colors.green,
                           fontWeight: FontWeight.w600,
@@ -520,14 +1454,26 @@ Write-Output (Join-Path \$dest 'scrcpy.exe')
         ),
       ),
       actions: [
+        if (totalRunning > 1)
+          TextButton.icon(
+            onPressed: _busy ? null : _stopAllSessions,
+            icon: const Icon(Icons.stop, size: 16),
+            label: Text('停止全部 ($totalRunning)'),
+          ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('关闭'),
         ),
         ElevatedButton.icon(
+          style: isRunningSelected
+              ? ElevatedButton.styleFrom(backgroundColor: Colors.redAccent)
+              : null,
           onPressed: _busy ? null : _launchScrcpy,
-          icon: const Icon(Icons.play_arrow, size: 18),
-          label: const Text('启动真熄屏操控'),
+          icon: Icon(
+            isRunningSelected ? Icons.stop : Icons.play_arrow,
+            size: 18,
+          ),
+          label: Text(isRunningSelected ? '停止该设备操控' : '启动真熄屏操控'),
         ),
       ],
     );

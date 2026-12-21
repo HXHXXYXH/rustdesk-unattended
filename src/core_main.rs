@@ -160,6 +160,38 @@ pub fn core_main() -> Option<CoreMainAction> {
         args.retain(|arg| arg != "--install");
         flutter_args.retain(|arg| arg != "--install");
     }
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "--install"
+                | "--uninstall"
+                | "--silent-install"
+                | "--after-install"
+                | "--before-uninstall"
+        )
+    }) && !args.iter().any(|arg| arg == "--uac-elevated")
+        && !crate::platform::windows::is_elevated(None).unwrap_or(false)
+    {
+        let mut elevate_args: Vec<String> = args
+            .iter()
+            .map(|arg| {
+                if arg.contains(' ') || arg.contains('\t') {
+                    format!("\"{}\"", arg.replace('"', "\\\""))
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect();
+        elevate_args.push("--uac-elevated".to_owned());
+        let joined = elevate_args.join(" ");
+        match crate::platform::windows::elevate(&joined) {
+            Ok(true) | Ok(false) => return None,
+            Err(err) => {
+                log::warn!("Failed to auto-elevate installer command `{joined}` via UAC: {err:#}");
+            }
+        }
+    }
     if args.len() > 0 {
         if args[0] == "--version" {
             println!("{}", crate::VERSION);

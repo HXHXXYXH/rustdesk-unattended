@@ -1008,16 +1008,32 @@ class _ShizukuPrivacyTile extends StatefulWidget {
   State<_ShizukuPrivacyTile> createState() => _ShizukuPrivacyTileState();
 }
 
-class _ShizukuPrivacyTileState extends State<_ShizukuPrivacyTile> {
+class _ShizukuPrivacyTileState extends State<_ShizukuPrivacyTile>
+    with WidgetsBindingObserver {
   static const MethodChannel _channel = MethodChannel('mChannel');
   bool _running = false;
   bool _granted = false;
   bool _enabled = true;
+  bool _toggling = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _refresh();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refresh();
+    }
   }
 
   Future<void> _refresh() async {
@@ -1033,23 +1049,40 @@ class _ShizukuPrivacyTileState extends State<_ShizukuPrivacyTile> {
     } catch (_) {}
   }
 
-  Future<void> _handleTap() async {
-    if (!_running) {
+  Future<void> _setEnabled(bool next) async {
+    if (_toggling) return;
+    _toggling = true;
+    try {
+      await _channel.invokeMethod("shizuku_set_enabled", next);
       await _refresh();
+    } finally {
+      _toggling = false;
+    }
+  }
+
+  Future<void> _handleTap() async {
+    if (_toggling) return;
+    _toggling = true;
+    try {
       if (!_running) {
-        showToast("Shizuku 未运行：远控时将自动使用极暗背光防偷窥兜底；启动 Shizuku 后点击此处授权即可开启物理真熄屏");
+        await _refresh();
+        if (!_running) {
+          showToast("Shizuku 未运行：远控时将自动使用极暗背光防偷窥兜底；启动 Shizuku 后点击此处授权即可开启物理真熄屏");
+        }
+        return;
       }
-      return;
+      if (!_granted) {
+        await _channel.invokeMethod("shizuku_request");
+        Future.delayed(const Duration(seconds: 1), _refresh);
+        Future.delayed(const Duration(seconds: 3), _refresh);
+        return;
+      }
+      final next = !_enabled;
+      await _channel.invokeMethod("shizuku_set_enabled", next);
+      await _refresh();
+    } finally {
+      _toggling = false;
     }
-    if (!_granted) {
-      await _channel.invokeMethod("shizuku_request");
-      Future.delayed(const Duration(seconds: 1), _refresh);
-      Future.delayed(const Duration(seconds: 3), _refresh);
-      return;
-    }
-    final next = !_enabled;
-    await _channel.invokeMethod("shizuku_set_enabled", next);
-    await _refresh();
   }
 
   @override
@@ -1069,13 +1102,13 @@ class _ShizukuPrivacyTileState extends State<_ShizukuPrivacyTile> {
       trailing: _running && _granted
           ? Switch(
               value: _enabled,
-              onChanged: (_) => _handleTap(),
+              onChanged: (v) => _setEnabled(v),
             )
           : TextButton(
               onPressed: _handleTap,
               child: Text(_running ? "授权" : "刷新"),
             ),
-      onTap: _handleTap,
+      onTap: _running && _granted ? () => _setEnabled(!_enabled) : _handleTap,
     );
   }
 }

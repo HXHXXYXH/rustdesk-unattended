@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 Apply custom RustDesk modifications cleanly and idempotently.
 
 Included patches (keeping all security/anti-brute-force D1/D2 & B3 protections intact,
@@ -20,7 +20,10 @@ and preserving official update check):
           `DisplayControl`/`SurfaceControl.setDisplayPowerMode(0)` across Android 9-15+) with
           automatic zero-permission ultra-dim backlight fallback (`0.004f`) + in-app Shizuku tile.
   8. [P5] Windows Desktop integrated USB Android privacy console (`scrcpy -Sw --power-off-on-close`,
-          auto-download official scrcpy-win64, 1-click ADB `PROJECT_MEDIA` grant & Shizuku activator).
+          multi-device `-s` selector, active RustDesk/scrcpy conflict guard, Mainland China mirror
+          auto-failover with SHA-256 verification, 1-click ADB `PROJECT_MEDIA` grant & Shizuku activator).
+  9. [P6] Windows installer & uninstaller automatic UAC elevation (`ShellExecuteW("runas")`) before
+          staging into `C:\Windows\Temp`, eliminating `0xD0000022` access-denied installation failures.
 """
 
 import argparse
@@ -462,7 +465,32 @@ def main() -> int:
         }""",
     )
 
-    # 4f. [P2+P3] on_close: guard auto-lock to interactive remote sessions, wait 350ms before dropping Windows privacy screen, and lock Android via AccessibilityService
+    # 4f. [P2+P3] on_close: guard auto-lock to interactive remote sessions, skip locking if another remote controller is still active, wait 350ms before dropping Windows privacy screen, and lock Android via AccessibilityService
+    patch_file(
+        root,
+        "src/server/connection.rs",
+        "P2-authed-has-other-remote",
+        """        pub fn session_reconnected(id: i32, key: &SessionKey) -> bool {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            conns
+                .iter()
+                .any(|c| Self::is_newer_session_remote(c, id, key))
+        }""",
+        """        pub fn session_reconnected(id: i32, key: &SessionKey) -> bool {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            conns
+                .iter()
+                .any(|c| Self::is_newer_session_remote(c, id, key))
+        }
+
+        pub fn has_other_remote_conn(exclude_id: i32) -> bool {
+            let conns = AUTHED_CONNS.lock().unwrap();
+            conns
+                .iter()
+                .any(|c| c.conn_id != exclude_id && c.conn_type == AuthConnType::Remote)
+        }""",
+    )
+
     patch_file(
         root,
         "src/server/connection.rs",
@@ -483,6 +511,7 @@ def main() -> int:
             && self.keyboard
             && !self.disable_keyboard
             && !raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key())
+            && !raii::AuthedConnID::has_other_remote_conn(self.inner.id())
         {
             #[cfg(target_os = "macos")]
             privacy_mode::macos::turn_off_before_lock(self.inner.id());
@@ -639,12 +668,12 @@ def main() -> int:
         """            "half_scale" -> {
                 val halfScale = arg1.toBoolean()""",
         """            "privacy_on" -> {
-                Log.d(logTag, "from rust:privacy_on")
-                AndroidPrivacyHelper.enterPrivacyMode(this)
+                Log.d(logTag, "from rust:privacy_on ($arg1)")
+                AndroidPrivacyHelper.enterPrivacyMode(this, arg1.ifEmpty { "default" })
             }
             "privacy_off" -> {
-                Log.d(logTag, "from rust:privacy_off ($arg1)")
-                AndroidPrivacyHelper.exitPrivacyMode(this, arg1 == "keep_off")
+                Log.d(logTag, "from rust:privacy_off ($arg1, conn=$arg2)")
+                AndroidPrivacyHelper.exitPrivacyMode(this, arg1 == "keep_off", arg2.ifEmpty { null })
             }
             "half_scale" -> {
                 val halfScale = arg1.toBoolean()""",
@@ -730,7 +759,12 @@ def main() -> int:
                         && !conn.disable_keyboard
                     {
                         conn.android_privacy_pending = false;
-                        let _ = scrap::android::call_main_service_set_by_name("privacy_on", None, None);
+                        let conn_id = conn.inner.id().to_string();
+                        let _ = scrap::android::call_main_service_set_by_name(
+                            "privacy_on",
+                            Some(&conn_id),
+                            None,
+                        );
                     }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();""",
     )
@@ -747,12 +781,18 @@ def main() -> int:
                 && self.lock_after_session_end
                 && self.keyboard
                 && !self.disable_keyboard
+                && !raii::AuthedConnID::has_other_remote_conn(self.inner.id())
             {
                 Some("keep_off")
             } else {
                 None
             };
-            let _ = scrap::android::call_main_service_set_by_name("privacy_off", keep_off, None);
+            let conn_id = self.inner.id().to_string();
+            let _ = scrap::android::call_main_service_set_by_name(
+                "privacy_off",
+                keep_off,
+                Some(&conn_id),
+            );
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let data = ipc::Data::Close;""",
@@ -808,16 +848,32 @@ class _ShizukuPrivacyTile extends StatefulWidget {
   State<_ShizukuPrivacyTile> createState() => _ShizukuPrivacyTileState();
 }
 
-class _ShizukuPrivacyTileState extends State<_ShizukuPrivacyTile> {
+class _ShizukuPrivacyTileState extends State<_ShizukuPrivacyTile>
+    with WidgetsBindingObserver {
   static const MethodChannel _channel = MethodChannel('mChannel');
   bool _running = false;
   bool _granted = false;
   bool _enabled = true;
+  bool _toggling = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _refresh();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refresh();
+    }
   }
 
   Future<void> _refresh() async {
@@ -833,23 +889,40 @@ class _ShizukuPrivacyTileState extends State<_ShizukuPrivacyTile> {
     } catch (_) {}
   }
 
-  Future<void> _handleTap() async {
-    if (!_running) {
+  Future<void> _setEnabled(bool next) async {
+    if (_toggling) return;
+    _toggling = true;
+    try {
+      await _channel.invokeMethod("shizuku_set_enabled", next);
       await _refresh();
+    } finally {
+      _toggling = false;
+    }
+  }
+
+  Future<void> _handleTap() async {
+    if (_toggling) return;
+    _toggling = true;
+    try {
       if (!_running) {
-        showToast("Shizuku 未运行：远控时将自动使用极暗背光防偷窥兜底；启动 Shizuku 后点击此处授权即可开启物理真熄屏");
+        await _refresh();
+        if (!_running) {
+          showToast("Shizuku 未运行：远控时将自动使用极暗背光防偷窥兜底；启动 Shizuku 后点击此处授权即可开启物理真熄屏");
+        }
+        return;
       }
-      return;
+      if (!_granted) {
+        await _channel.invokeMethod("shizuku_request");
+        Future.delayed(const Duration(seconds: 1), _refresh);
+        Future.delayed(const Duration(seconds: 3), _refresh);
+        return;
+      }
+      final next = !_enabled;
+      await _channel.invokeMethod("shizuku_set_enabled", next);
+      await _refresh();
+    } finally {
+      _toggling = false;
     }
-    if (!_granted) {
-      await _channel.invokeMethod("shizuku_request");
-      Future.delayed(const Duration(seconds: 1), _refresh);
-      Future.delayed(const Duration(seconds: 3), _refresh);
-      return;
-    }
-    final next = !_enabled;
-    await _channel.invokeMethod("shizuku_set_enabled", next);
-    await _refresh();
   }
 
   @override
@@ -869,13 +942,13 @@ class _ShizukuPrivacyTileState extends State<_ShizukuPrivacyTile> {
       trailing: _running && _granted
           ? Switch(
               value: _enabled,
-              onChanged: (_) => _handleTap(),
+              onChanged: (v) => _setEnabled(v),
             )
           : TextButton(
               onPressed: _handleTap,
               child: Text(_running ? "授权" : "刷新"),
             ),
-      onTap: _handleTap,
+      onTap: _running && _granted ? () => _setEnabled(!_enabled) : _handleTap,
     );
   }
 }""",
@@ -933,6 +1006,83 @@ import '../widgets/scrcpy_usb_dialog.dart';""",
   }
 
   buildRightPane(BuildContext context) {""",
+    )
+
+    # 9a. [P6] Windows goto_install: automatically request UAC elevation before opening InstallPage
+    patch_file(
+        root,
+        "src/ui_interface.rs",
+        "P6-uac-goto-install",
+        """#[inline]
+pub fn goto_install() {
+    allow_err!(crate::run_me(vec!["--install"]));
+    std::process::exit(0);
+}""",
+        """#[inline]
+pub fn goto_install() {
+    #[cfg(windows)]
+    if !crate::platform::windows::is_elevated(None).unwrap_or(false) {
+        match crate::platform::windows::elevate("--install --uac-elevated") {
+            Ok(true) => std::process::exit(0),
+            Ok(false) => {
+                log::info!("Windows UAC elevation for --install was cancelled by user");
+                return;
+            }
+            Err(err) => {
+                log::warn!("Failed to auto-elevate --install via UAC: {err:#}");
+            }
+        }
+    }
+    allow_err!(crate::run_me(vec!["--install"]));
+    std::process::exit(0);
+}""",
+    )
+
+    # 9b. [P6] Windows core_main: automatically elevate --install / --uninstall / --silent-install via UAC
+    patch_file(
+        root,
+        "src/core_main.rs",
+        "P6-uac-core-main",
+        """    if config::is_disable_installation() {
+        args.retain(|arg| arg != "--install");
+        flutter_args.retain(|arg| arg != "--install");
+    }""",
+        """    if config::is_disable_installation() {
+        args.retain(|arg| arg != "--install");
+        flutter_args.retain(|arg| arg != "--install");
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "--install"
+                | "--uninstall"
+                | "--silent-install"
+                | "--after-install"
+                | "--before-uninstall"
+        )
+    }) && !args.iter().any(|arg| arg == "--uac-elevated")
+        && !crate::platform::windows::is_elevated(None).unwrap_or(false)
+    {
+        let mut elevate_args: Vec<String> = args
+            .iter()
+            .map(|arg| {
+                if arg.contains(' ') || arg.contains('\\t') {
+                    format!("\\"{}\\"", arg.replace('"', "\\\\\\""))
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect();
+        elevate_args.push("--uac-elevated".to_owned());
+        let joined = elevate_args.join(" ");
+        match crate::platform::windows::elevate(&joined) {
+            Ok(true) | Ok(false) => return None,
+            Err(err) => {
+                log::warn!("Failed to auto-elevate installer command `{joined}` via UAC: {err:#}");
+            }
+        }
+    }""",
     )
 
     # Optional [E4]: Keep :21114 port on https:// API URLs

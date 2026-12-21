@@ -15,15 +15,20 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import rikka.shizuku.Shizuku
+import java.util.Collections
 
 /**
  * Coordinates Android remote-session privacy protection (P4):
- *  1. When Shizuku is running, authorized, and enabled by user: uses DisplayPowerUserService
+ *  1. Tracks active incoming interactive session IDs (`activeSessions`) so multiple simultaneous
+ *     controllers never disrupt each other when one controller disconnects.
+ *  2. When Shizuku is running, authorized, and enabled by user: uses DisplayPowerUserService
  *     (UID 2000/0) to invoke SurfaceControl.setDisplayPowerMode(POWER_MODE_OFF = 0) for true
  *     physical screen-off + touch panel power-down.
- *  2. Automatic graceful fallback (when Shizuku is inactive/unauthorized/unsupported by ROM):
+ *  3. Automatic graceful fallback (when Shizuku is inactive/unauthorized/unsupported by ROM):
  *     attaches a 1x1 non-touchable transparent overlay with `screenBrightness = 0.004f` to dim
  *     the physical backlight without affecting MediaProjection capture or Accessibility input.
+ *  4. Live toggle support: flipping the Shizuku switch mid-session smoothly engages or disengages
+ *     physical screen-off without dropping the active remote session.
  */
 object AndroidPrivacyHelper {
     private const val TAG = "AndroidPrivacyHelper"
@@ -35,6 +40,7 @@ object AndroidPrivacyHelper {
     private const val POWER_MODE_NORMAL = 2
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val activeSessions: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private var dimOverlayView: View? = null
 
     @Volatile
@@ -106,8 +112,29 @@ object AndroidPrivacyHelper {
     }
 
     fun setShizukuScreenOffEnabled(context: Context, enabled: Boolean) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_SHIZUKU_ENABLED, enabled).apply()
+
+        // Sync live session cleanly if a remote session is currently active
+        if (activeSessions.isNotEmpty()) {
+            if (enabled && isShizukuGranted()) {
+                applyShizukuPowerMode(appCtx, POWER_MODE_OFF)
+            } else if (!enabled) {
+                pendingPowerMode = null
+                val svc = powerService
+                if (svc != null) {
+                    try {
+                        svc.setDisplayPowerMode(POWER_MODE_NORMAL)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Restore POWER_MODE_NORMAL on toggle off failed: ${t.message}")
+                    }
+                }
+                unbindShizukuService()
+                attachDimOverlay(appCtx)
+            }
+        }
     }
 
     fun requestShizukuPermission(): Boolean {
@@ -132,13 +159,15 @@ object AndroidPrivacyHelper {
         return mapOf(
             "running" to running,
             "granted" to granted,
-            "enabled" to enabled
+            "enabled" to enabled,
+            "activeSessions" to activeSessions.size
         )
     }
 
-    fun enterPrivacyMode(context: Context) {
+    fun enterPrivacyMode(context: Context, sessionId: String = "default") {
         val appCtx = context.applicationContext
         appContextRef = appCtx
+        activeSessions.add(sessionId.ifEmpty { "default" })
 
         // Always apply zero-latency ultra-dim backlight fallback first; if Shizuku succeeds in
         // powering off the physical panel, the dim overlay is removed automatically.
@@ -149,8 +178,21 @@ object AndroidPrivacyHelper {
         }
     }
 
-    fun exitPrivacyMode(context: Context, keepScreenOff: Boolean) {
+    fun exitPrivacyMode(context: Context, keepScreenOff: Boolean, sessionId: String? = null) {
         val appCtx = context.applicationContext
+        if (sessionId.isNullOrEmpty()) {
+            activeSessions.clear()
+        } else {
+            activeSessions.remove(sessionId)
+            if (activeSessions.isNotEmpty()) {
+                Log.d(
+                    TAG,
+                    "Keeping privacy mode active: ${activeSessions.size} other remote session(s) remain"
+                )
+                return
+            }
+        }
+
         removeDimOverlay(appCtx)
         pendingPowerMode = null
 

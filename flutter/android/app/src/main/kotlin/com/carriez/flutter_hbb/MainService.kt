@@ -181,12 +181,12 @@ class MainService : Service() {
                 }
             }
             "privacy_on" -> {
-                Log.d(logTag, "from rust:privacy_on")
-                AndroidPrivacyHelper.enterPrivacyMode(this)
+                Log.d(logTag, "from rust:privacy_on ($arg1)")
+                AndroidPrivacyHelper.enterPrivacyMode(this, arg1.ifEmpty { "default" })
             }
             "privacy_off" -> {
-                Log.d(logTag, "from rust:privacy_off ($arg1)")
-                AndroidPrivacyHelper.exitPrivacyMode(this, arg1 == "keep_off")
+                Log.d(logTag, "from rust:privacy_off ($arg1, conn=$arg2)")
+                AndroidPrivacyHelper.exitPrivacyMode(this, arg1 == "keep_off", arg2.ifEmpty { null })
             }
             "half_scale" -> {
                 val halfScale = arg1.toBoolean()

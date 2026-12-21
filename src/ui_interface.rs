@@ -99,6 +99,19 @@ pub fn get_id() -> String {
 
 #[inline]
 pub fn goto_install() {
+    #[cfg(windows)]
+    if !crate::platform::windows::is_elevated(None).unwrap_or(false) {
+        match crate::platform::windows::elevate("--install --uac-elevated") {
+            Ok(true) => std::process::exit(0),
+            Ok(false) => {
+                log::info!("Windows UAC elevation for --install was cancelled by user");
+                return;
+            }
+            Err(err) => {
+                log::warn!("Failed to auto-elevate --install via UAC: {err:#}");
+            }
+        }
+    }
     allow_err!(crate::run_me(vec!["--install"]));
     std::process::exit(0);
 }
