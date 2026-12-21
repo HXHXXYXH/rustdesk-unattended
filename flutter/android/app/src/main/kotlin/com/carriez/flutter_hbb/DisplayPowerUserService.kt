@@ -5,20 +5,36 @@ import android.content.Context
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import androidx.annotation.Keep
 import dalvik.system.PathClassLoader
+import java.lang.reflect.Method
 import kotlin.system.exitProcess
 
 /**
  * Shizuku UserService running with elevated shell (UID 2000) or root (UID 0) privilege.
- * Mirrors scrcpy's DisplayControl / SurfaceControl reflection across Android 9-15+
- * so RustDesk can cut power to the physical screen panel (`POWER_MODE_OFF = 0`) while
- * keeping the OS awake and virtual display streaming cleanly.
+ * 1. [P4] Mirrors scrcpy's DisplayControl / SurfaceControl reflection across Android 9-15+
+ *    so RustDesk can cut power to the physical screen panel (`POWER_MODE_OFF = 0`) while
+ *    keeping the OS awake and virtual display streaming cleanly.
+ * 2. [P7] Injects hardware-level KeyEvents via InputManagerGlobal / InputManager
+ *    (`INJECT_INPUT_EVENT_MODE_ASYNC = 0`) so PC keyboard typing works natively even on
+ *    FLAG_SECURE lock screen PIN pads, Alipay/WeChat/bank payment keypads, and Android 13-15
+ *    views without an Accessibility InputConnection.
  */
 @Keep
 @SuppressLint("PrivateApi", "BlockedPrivateApi", "SoonBlockedPrivateApi", "DiscouragedPrivateApi")
 class DisplayPowerUserService : IDisplayPowerService.Stub {
+
+    @Volatile
+    private var cachedInputManager: Any? = null
+
+    @Volatile
+    private var cachedInjectMethod: Method? = null
 
     @Keep
     constructor() : super()
@@ -32,6 +48,66 @@ class DisplayPowerUserService : IDisplayPowerService.Stub {
 
     override fun getUid(): Int {
         return Process.myUid()
+    }
+
+    override fun injectKeyEvent(action: Int, keyCode: Int, metaState: Int): Boolean {
+        if (keyCode <= 0) return false
+        return try {
+            val pair = ensureInputManager() ?: return false
+            val now = SystemClock.uptimeMillis()
+            val event = KeyEvent(
+                now,
+                now,
+                action,
+                keyCode,
+                0,
+                metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0,
+                0,
+                InputDevice.SOURCE_KEYBOARD
+            )
+            (pair.second.invoke(pair.first, event, 0) as? Boolean) ?: false
+        } catch (t: Throwable) {
+            Log.w(TAG, "injectKeyEvent(action=$action, keyCode=$keyCode, meta=$metaState) failed: ${t.message}")
+            false
+        }
+    }
+
+    private fun ensureInputManager(): Pair<Any, Method>? {
+        val mgr = cachedInputManager
+        val method = cachedInjectMethod
+        if (mgr != null && method != null) return Pair(mgr, method)
+
+        // Android 14+ (API 34+) moved getInstance() to InputManagerGlobal.
+        val classNames = if (Build.VERSION.SDK_INT >= 34) {
+            listOf(
+                "android.hardware.input.InputManagerGlobal",
+                "android.hardware.input.InputManager"
+            )
+        } else {
+            listOf(
+                "android.hardware.input.InputManager",
+                "android.hardware.input.InputManagerGlobal"
+            )
+        }
+        for (clsName in classNames) {
+            try {
+                val cls = Class.forName(clsName)
+                val getInstance = cls.getMethod("getInstance")
+                val instance = getInstance.invoke(null) ?: continue
+                val inject = cls.getMethod(
+                    "injectInputEvent",
+                    InputEvent::class.java,
+                    java.lang.Integer.TYPE
+                )
+                cachedInputManager = instance
+                cachedInjectMethod = inject
+                return Pair(instance, inject)
+            } catch (_: Throwable) {
+            }
+        }
+        return null
     }
 
     override fun setDisplayPowerMode(mode: Int): Boolean {

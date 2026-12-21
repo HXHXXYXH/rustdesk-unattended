@@ -737,8 +737,9 @@ jobs:
             echo "  - \`P2\`：全平台默认开启断开自动锁屏（含断网/合盖异常断开与多端并发防误锁），Windows 端采用零闪屏锁屏时序"
             echo "  - \`P3\`：Android 远控断开后自动调用系统无障碍接口锁屏熄屏（\`GLOBAL_ACTION_LOCK_SCREEN\`）"
             echo "  - \`P4\`：Android 端内置 Shizuku 真物理熄屏（兼容 Android 9–15+，支持多会话引用计数与会话中实时切换）+ 免权限 \`0.4%\` 极暗背光防偷窥兜底"
-            echo "  - \`P5\`：Windows 首页原生集成「USB 手机熄屏」控制台（多设备 \`-s\` 独立选控、RustDesk 活跃远控/熄屏冲突检测、大陆高速镜像源自动故障切换 + SHA-256 校验、一键 ADB 永久录屏授权 / 激活 Shizuku）"
+            echo "  - \`P5\`：Windows 首页原生集成「USB 手机熄屏」控制台（多设备 \`-s\` 独立选控、RustDesk 活跃远控/熄屏冲突检测、大陆高速镜像源自动故障切换 + SHA-256 校验、一键 ADB 永久录屏/激活 Shizuku + **黑屏盲输支付/锁屏密码解锁**）"
             echo "  - \`P6\`：Windows 安装/卸载/静默安装自动唤起 UAC 管理员提权，彻底解决非管理员环境下 \`C:\\Windows\\Temp\` 权限不足导致的 \`0xD0000022\` 安装失败"
+            echo "  - \`P7\`：Android 端 Shizuku 硬件级真键盘映射（\`UID 2000 InputManager.injectInputEvent\` + 小键盘归一化），彻底解决 Android 13–15 锁屏黑屏输 PIN、支付宝/微信/银行支付黑屏输密码及任意界面电脑键盘映射不进去的问题（保留中文输入法兼容）"
             if [ "${{ needs.resolve.outputs.allow_https_21114 }}" = "true" ]; then
               echo "  - \`E4\`（可选已开启）：允许 HTTPS API Server 保留 \`:21114\` 端口"
             fi
@@ -755,8 +756,9 @@ jobs:
             echo "  - \`P2\`: Default-enable \`Lock after session end\` (including abrupt network drops & multi-controller safety) with zero-flash Windows lock order"
             echo "  - \`P3\`: Android auto-lock screen on disconnect via \`GLOBAL_ACTION_LOCK_SCREEN\` (API 28+)"
             echo "  - \`P4\`: Android Shizuku true physical screen-off (Android 9–15+, multi-session ref-counted + live toggle) with automatic ultra-dim (\`0.4%\`) anti-peeking fallback"
-            echo "  - \`P5\`: Windows integrated USB Android privacy console (multi-device \`-s\` selector, active RustDesk/scrcpy conflict guard, Mainland China mirrors + SHA-256 verification, 1-click ADB \`PROJECT_MEDIA\` grant / Shizuku activator)"
+            echo "  - \`P5\`: Windows integrated USB Android privacy console (multi-device \`-s\` selector, active RustDesk/scrcpy conflict guard, Mainland China mirrors + SHA-256 verification, 1-click ADB \`PROJECT_MEDIA\`/Shizuku + masked ADB KeyEvent blind unlock/payment PIN input)"
             echo "  - \`P6\`: Windows installer/uninstaller auto-UAC elevation (\`runas\`) before staging in \`C:\\Windows\\Temp\`, fixing \`0xD0000022\` access-denied failures"
+            echo "  - \`P7\`: Android Shizuku hardware keyboard injection (\`UID 2000 InputManager.injectInputEvent\` + numpad normalization), enabling direct PC keyboard & numpad input on Android 13-15 lock screen PIN pads, FLAG_SECURE payment screens, and apps without InputConnection (while keeping Chinese IME text intact)"
             if [ "${{ needs.resolve.outputs.allow_https_21114 }}" = "true" ]; then
               echo "  - \`E4\` (optional enabled): Preserve explicit \`:21114\` port on HTTPS API URLs"
             fi

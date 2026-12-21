@@ -480,6 +480,42 @@ class InputService : AccessibilityService() {
             }
         }
 
+        // [P7] Hardware-level key injection via Shizuku (UID 2000 InputManager.injectInputEvent):
+        // Enables PC keyboard & numpad mapping on Android 13-15 lock screen PIN pads, Alipay/WeChat/bank
+        // FLAG_SECURE payment screens, and apps without an active Accessibility InputConnection.
+        // Non-ASCII text (e.g. Chinese IME characters) continues to use inputConnection.commitText below.
+        if (AndroidPrivacyHelper.isShizukuGranted()) {
+            val asciiText = textToCommit?.takeIf {
+                it.isNotEmpty() && it.all { ch -> ch.code in 0x20..0x7E || ch == '\n' || ch == '\t' }
+            }
+            if (asciiText != null) {
+                if (AndroidPrivacyHelper.injectAsciiText(this, asciiText)) {
+                    return
+                }
+            } else if (textToCommit == null) {
+                val hardwareEvent = ke ?: KeyEventConverter.toAndroidKeyEvent(keyEvent)
+                if (hardwareEvent.keyCode > 0) {
+                    val okDown = AndroidPrivacyHelper.injectKeyEvent(
+                        this,
+                        hardwareEvent.action,
+                        hardwareEvent.keyCode,
+                        hardwareEvent.metaState
+                    )
+                    if (okDown) {
+                        if (keyEvent.getPress() && hardwareEvent.action == KeyEventAndroid.ACTION_DOWN) {
+                            AndroidPrivacyHelper.injectKeyEvent(
+                                this,
+                                KeyEventAndroid.ACTION_UP,
+                                hardwareEvent.keyCode,
+                                hardwareEvent.metaState
+                            )
+                        }
+                        return
+                    }
+                }
+            }
+        }
+
         if (Build.VERSION.SDK_INT >= 33) {
             getInputMethod()?.let { inputMethod ->
                 inputMethod.getCurrentInputConnection()?.let { inputConnection ->

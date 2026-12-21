@@ -21,9 +21,14 @@ and preserving official update check):
           automatic zero-permission ultra-dim backlight fallback (`0.004f`) + in-app Shizuku tile.
   8. [P5] Windows Desktop integrated USB Android privacy console (`scrcpy -Sw --power-off-on-close`,
           multi-device `-s` selector, active RustDesk/scrcpy conflict guard, Mainland China mirror
-          auto-failover with SHA-256 verification, 1-click ADB `PROJECT_MEDIA` grant & Shizuku activator).
+          auto-failover with SHA-256 verification, 1-click ADB `PROJECT_MEDIA` grant, Shizuku
+          activator, and masked ADB KeyEvent blind password/PIN unlock for lock & payment screens).
   9. [P6] Windows installer & uninstaller automatic UAC elevation (`ShellExecuteW("runas")`) before
           staging into `C:\Windows\Temp`, eliminating `0xD0000022` access-denied installation failures.
+ 10. [P7] Android Shizuku hardware-level keyboard mapping (`DisplayPowerUserService.injectKeyEvent`
+          via `InputManagerGlobal`/`InputManager.injectInputEvent` as UID 2000 + numpad normalization),
+          fixing PC keyboard & numpad input on Android 13-15 lock screen PIN pads, Alipay/WeChat/bank
+          FLAG_SECURE payment screens, and apps without an Accessibility InputConnection.
 """
 
 import argparse
@@ -1083,6 +1088,63 @@ pub fn goto_install() {
             }
         }
     }""",
+    )
+
+    # 10. [P7] Android InputService.kt: route ASCII & hardware keys via Shizuku UID 2000 InputManager.injectInputEvent
+    patch_file(
+        root,
+        "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/InputService.kt",
+        "P7-inputservice-shizuku-keyboard",
+        """        ke?.let { event ->
+            if (tryHandleVolumeKeyEvent(event)) {
+                return
+            } else if (tryHandlePowerKeyEvent(event)) {
+                return
+            }
+        }""",
+        r"""        ke?.let { event ->
+            if (tryHandleVolumeKeyEvent(event)) {
+                return
+            } else if (tryHandlePowerKeyEvent(event)) {
+                return
+            }
+        }
+
+        // [P7] Hardware-level key injection via Shizuku (UID 2000 InputManager.injectInputEvent):
+        // Enables PC keyboard & numpad mapping on Android 13-15 lock screen PIN pads, Alipay/WeChat/bank
+        // FLAG_SECURE payment screens, and apps without an active Accessibility InputConnection.
+        // Non-ASCII text (e.g. Chinese IME characters) continues to use inputConnection.commitText below.
+        if (AndroidPrivacyHelper.isShizukuGranted()) {
+            val asciiText = textToCommit?.takeIf {
+                it.isNotEmpty() && it.all { ch -> ch.code in 0x20..0x7E || ch == '\n' || ch == '\t' }
+            }
+            if (asciiText != null) {
+                if (AndroidPrivacyHelper.injectAsciiText(this, asciiText)) {
+                    return
+                }
+            } else if (textToCommit == null) {
+                val hardwareEvent = ke ?: KeyEventConverter.toAndroidKeyEvent(keyEvent)
+                if (hardwareEvent.keyCode > 0) {
+                    val okDown = AndroidPrivacyHelper.injectKeyEvent(
+                        this,
+                        hardwareEvent.action,
+                        hardwareEvent.keyCode,
+                        hardwareEvent.metaState
+                    )
+                    if (okDown) {
+                        if (keyEvent.getPress() && hardwareEvent.action == KeyEventAndroid.ACTION_DOWN) {
+                            AndroidPrivacyHelper.injectKeyEvent(
+                                this,
+                                KeyEventAndroid.ACTION_UP,
+                                hardwareEvent.keyCode,
+                                hardwareEvent.metaState
+                            )
+                        }
+                        return
+                    }
+                }
+            }
+        }""",
     )
 
     # Optional [E4]: Keep :21114 port on https:// API URLs

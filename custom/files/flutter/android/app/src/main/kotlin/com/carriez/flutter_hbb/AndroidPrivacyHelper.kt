@@ -12,13 +12,18 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import rikka.shizuku.Shizuku
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
- * Coordinates Android remote-session privacy protection (P4):
+ * Coordinates Android remote-session privacy protection (P4) and Shizuku hardware keyboard
+ * injection (P7):
  *  1. Tracks active incoming interactive session IDs (`activeSessions`) so multiple simultaneous
  *     controllers never disrupt each other when one controller disconnects.
  *  2. When Shizuku is running, authorized, and enabled by user: uses DisplayPowerUserService
@@ -27,8 +32,9 @@ import java.util.Collections
  *  3. Automatic graceful fallback (when Shizuku is inactive/unauthorized/unsupported by ROM):
  *     attaches a 1x1 non-touchable transparent overlay with `screenBrightness = 0.004f` to dim
  *     the physical backlight without affecting MediaProjection capture or Accessibility input.
- *  4. Live toggle support: flipping the Shizuku switch mid-session smoothly engages or disengages
- *     physical screen-off without dropping the active remote session.
+ *  4. [P7] Hardware keyboard injection via DisplayPowerUserService.injectKeyEvent (UID 2000)
+ *     so PC keyboard & numpad input works natively on FLAG_SECURE lock screen PIN pads,
+ *     Alipay/WeChat/bank payment keypads, and Android 13-15 screens without InputConnection.
  */
 object AndroidPrivacyHelper {
     private const val TAG = "AndroidPrivacyHelper"
@@ -41,6 +47,7 @@ object AndroidPrivacyHelper {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeSessions: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    private val bindLock = Any()
     private var dimOverlayView: View? = null
 
     @Volatile
@@ -48,6 +55,9 @@ object AndroidPrivacyHelper {
 
     @Volatile
     private var isBinding: Boolean = false
+
+    @Volatile
+    private var bindLatch: CountDownLatch? = null
 
     @Volatile
     private var pendingPowerMode: Int? = null
@@ -58,15 +68,27 @@ object AndroidPrivacyHelper {
     @Volatile
     private var appContextRef: Context? = null
 
+    private val virtualKeyMap: KeyCharacterMap? by lazy {
+        try {
+            KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            isBinding = false
             val svc = if (binder != null && binder.pingBinder()) {
                 IDisplayPowerService.Stub.asInterface(binder)
             } else {
                 null
             }
-            powerService = svc
+            synchronized(bindLock) {
+                isBinding = false
+                powerService = svc
+                bindLatch?.countDown()
+                bindLatch = null
+            }
             val mode = pendingPowerMode
             pendingPowerMode = null
             if (svc != null && mode != null) {
@@ -83,8 +105,12 @@ object AndroidPrivacyHelper {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            isBinding = false
-            powerService = null
+            synchronized(bindLock) {
+                isBinding = false
+                powerService = null
+                bindLatch?.countDown()
+                bindLatch = null
+            }
         }
     }
 
@@ -131,7 +157,6 @@ object AndroidPrivacyHelper {
                         Log.w(TAG, "Restore POWER_MODE_NORMAL on toggle off failed: ${t.message}")
                     }
                 }
-                unbindShizukuService()
                 attachDimOverlay(appCtx)
             }
         }
@@ -173,8 +198,14 @@ object AndroidPrivacyHelper {
         // powering off the physical panel, the dim overlay is removed automatically.
         attachDimOverlay(appCtx)
 
-        if (isShizukuScreenOffEnabled(appCtx) && isShizukuGranted()) {
-            applyShizukuPowerMode(appCtx, POWER_MODE_OFF)
+        if (isShizukuGranted()) {
+            if (isShizukuScreenOffEnabled(appCtx)) {
+                applyShizukuPowerMode(appCtx, POWER_MODE_OFF)
+            } else {
+                // Pre-bind UserService even when screen-off is paused so [P7] hardware keyboard
+                // injection has 0ms latency on lock screen & payment keypads.
+                ensureServiceBound(appCtx, null)
+            }
         }
     }
 
@@ -207,6 +238,128 @@ object AndroidPrivacyHelper {
         unbindShizukuService()
     }
 
+    /**
+     * [P7] Normalize Numpad keycodes to primary digit/enter keycodes so PIN pads and
+     * Alipay/WeChat/bank payment keypads accept right-hand PC numpad input reliably.
+     */
+    private fun normalizeKeyCode(keyCode: Int): Int {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_NUMPAD_0 -> KeyEvent.KEYCODE_0
+            KeyEvent.KEYCODE_NUMPAD_1 -> KeyEvent.KEYCODE_1
+            KeyEvent.KEYCODE_NUMPAD_2 -> KeyEvent.KEYCODE_2
+            KeyEvent.KEYCODE_NUMPAD_3 -> KeyEvent.KEYCODE_3
+            KeyEvent.KEYCODE_NUMPAD_4 -> KeyEvent.KEYCODE_4
+            KeyEvent.KEYCODE_NUMPAD_5 -> KeyEvent.KEYCODE_5
+            KeyEvent.KEYCODE_NUMPAD_6 -> KeyEvent.KEYCODE_6
+            KeyEvent.KEYCODE_NUMPAD_7 -> KeyEvent.KEYCODE_7
+            KeyEvent.KEYCODE_NUMPAD_8 -> KeyEvent.KEYCODE_8
+            KeyEvent.KEYCODE_NUMPAD_9 -> KeyEvent.KEYCODE_9
+            KeyEvent.KEYCODE_NUMPAD_ENTER -> KeyEvent.KEYCODE_ENTER
+            KeyEvent.KEYCODE_NUMPAD_DOT -> KeyEvent.KEYCODE_PERIOD
+            KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> KeyEvent.KEYCODE_MINUS
+            KeyEvent.KEYCODE_NUMPAD_ADD -> KeyEvent.KEYCODE_PLUS
+            KeyEvent.KEYCODE_NUMPAD_DIVIDE -> KeyEvent.KEYCODE_SLASH
+            KeyEvent.KEYCODE_NUMPAD_MULTIPLY -> KeyEvent.KEYCODE_STAR
+            else -> keyCode
+        }
+    }
+
+    /**
+     * [P7] Inject a single hardware KeyEvent through Shizuku UserService (UID 2000).
+     */
+    fun injectKeyEvent(context: Context, action: Int, keyCode: Int, metaState: Int): Boolean {
+        val normalized = normalizeKeyCode(keyCode)
+        if (normalized <= 0 || !isShizukuGranted()) return false
+        val svc = getOrBindService(context.applicationContext) ?: return false
+        return try {
+            svc.injectKeyEvent(action, normalized, metaState)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku injectKeyEvent($action, $normalized) failed: ${t.message}")
+            powerService = null
+            false
+        }
+    }
+
+    /**
+     * [P7] Convert pure printable ASCII text into hardware KeyEvents and inject via Shizuku.
+     */
+    fun injectAsciiText(context: Context, text: String): Boolean {
+        if (text.isEmpty() || !isShizukuGranted()) return false
+        val kcm = virtualKeyMap ?: return false
+        val events = kcm.getEvents(text.toCharArray()) ?: return false
+        if (events.isEmpty()) return false
+        val svc = getOrBindService(context.applicationContext) ?: return false
+        return try {
+            var allOk = true
+            for (ev in events) {
+                val ok = svc.injectKeyEvent(ev.action, normalizeKeyCode(ev.keyCode), ev.metaState)
+                if (!ok) {
+                    allOk = false
+                    break
+                }
+            }
+            allOk
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku injectAsciiText failed: ${t.message}")
+            powerService = null
+            false
+        }
+    }
+
+    private fun getOrBindService(appCtx: Context): IDisplayPowerService? {
+        val cached = powerService
+        if (cached != null && cached.asBinder().pingBinder()) {
+            return cached
+        }
+        val latch = ensureServiceBound(appCtx, null)
+        // Never block the Android UI main thread; Rust FFI key callbacks run on worker threads.
+        if (latch != null && Looper.myLooper() != Looper.getMainLooper()) {
+            try {
+                latch.await(350, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+            }
+        }
+        val ready = powerService
+        return if (ready != null && ready.asBinder().pingBinder()) ready else null
+    }
+
+    private fun ensureServiceBound(context: Context, mode: Int?): CountDownLatch? {
+        synchronized(bindLock) {
+            if (mode != null) {
+                pendingPowerMode = mode
+            }
+            val cached = powerService
+            if (cached != null && cached.asBinder().pingBinder()) {
+                return null
+            }
+            if (isBinding) {
+                return bindLatch
+            }
+            val latch = CountDownLatch(1)
+            bindLatch = latch
+            try {
+                val args = Shizuku.UserServiceArgs(
+                    ComponentName(context.packageName, DisplayPowerUserService::class.java.name)
+                )
+                    .tag("rustdesk_display_power")
+                    .daemon(false)
+                    .processNameSuffix("display_power")
+                    .debuggable(false)
+                    .version(2)
+                boundArgs = args
+                isBinding = true
+                Shizuku.bindUserService(args, serviceConnection)
+                return latch
+            } catch (t: Throwable) {
+                isBinding = false
+                bindLatch = null
+                if (mode != null) pendingPowerMode = null
+                Log.w(TAG, "Shizuku.bindUserService failed: ${t.message}")
+                return null
+            }
+        }
+    }
+
     private fun applyShizukuPowerMode(context: Context, mode: Int) {
         val svc = powerService
         if (svc != null && svc.asBinder().pingBinder()) {
@@ -222,34 +375,20 @@ object AndroidPrivacyHelper {
                 powerService = null
             }
         }
-
-        pendingPowerMode = mode
-        if (isBinding) return
-
-        try {
-            val args = Shizuku.UserServiceArgs(
-                ComponentName(context.packageName, DisplayPowerUserService::class.java.name)
-            )
-                .tag("rustdesk_display_power")
-                .daemon(false)
-                .processNameSuffix("display_power")
-                .debuggable(false)
-                .version(1)
-            boundArgs = args
-            isBinding = true
-            Shizuku.bindUserService(args, serviceConnection)
-        } catch (t: Throwable) {
-            isBinding = false
-            pendingPowerMode = null
-            Log.w(TAG, "Shizuku.bindUserService failed, keeping dim fallback: ${t.message}")
-        }
+        ensureServiceBound(context, mode)
     }
 
     private fun unbindShizukuService() {
-        val args = boundArgs ?: return
-        boundArgs = null
-        powerService = null
-        isBinding = false
+        val args: Shizuku.UserServiceArgs?
+        synchronized(bindLock) {
+            args = boundArgs
+            boundArgs = null
+            powerService = null
+            isBinding = false
+            bindLatch?.countDown()
+            bindLatch = null
+        }
+        if (args == null) return
         try {
             if (isShizukuRunning()) {
                 Shizuku.unbindUserService(args, serviceConnection, true)

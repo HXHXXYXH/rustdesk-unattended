@@ -4,7 +4,7 @@
   <sub>Privacy-First Unattended Self-Hosted RustDesk (Auto Privacy Screen · Auto-Lock · Shizuku &amp; scrcpy · One-Click &amp; AI Deploy)</sub><br><br>
   <a href="../../releases/latest"><strong>📦 直接下载最新版 (Releases)</strong></a> •
   <a href="#-快速开始3-种上手方案"><strong>⚡ 一键部署 / AI 部署</strong></a> •
-  <a href="#1-原理解析与本-fork-源码改动清单">🔧 定制补丁 (B1–P6)</a> •
+  <a href="#1-原理解析与本-fork-源码改动清单">🔧 定制补丁 (B1–P7)</a> •
   <a href="#2-整套系统从-0-到-1-完整部署教程">📖 全流程教程</a> •
   <a href="docs/README-ZH.md">原版中文 README</a>
 </p>
@@ -180,8 +180,9 @@ flowchart TD
 | **P2** | 全平台默认开启断开自动锁屏 + Windows 零闪屏锁屏时序 | `src/server/connection.rs`、`src/common.rs` | 被控端与控制端默认开启 `Lock after session end`（工具栏仍可单次取消勾选）；仅对交互式远控会话生效（文件传输/端口转发/纯观看模式不误锁）；不仅涵盖正常断开与超时，**连校园 Wi-Fi 突然中断或直接合盖导致的视频/消息发送异常也会自动锁屏**；Windows 端强制采用 **先锁屏 + 保持黑屏遮罩 350ms → 再撤掉遮罩** 顺序，实现 **黑屏 → Windows 锁屏界面 零桌面闪屏切换**。 |
 | **P3** | Android 远控结束自动锁屏熄屏（API 28+） | `src/server/connection.rs`、`MainService.kt`、`flutter/lib/common/widgets/toolbar.dart` | 补齐原版 RustDesk 在 Android 端跳过 `lock_screen()` 的短板：断开远控时自动通过已开启的无障碍服务调用系统 `GLOBAL_ACTION_LOCK_SCREEN` 立即锁屏并熄屏，同时在控制端工具栏放开 Android 设备的 `Lock after session end` 开关（无需额外权限）。 |
 | **P4** | Android 端 Shizuku 真物理熄屏 + 极暗背光防偷窥兜底 | `AndroidPrivacyHelper.kt`、`DisplayPowerUserService.kt`、`IDisplayPowerService.aidl`、`MainService.kt`、`MainActivity.kt`、`server_page.dart`、`src/server/connection.rs` | 远控接入 Android 时自动启用防偷窥：<br>• 若手机已运行并授权 **Shizuku**（可在 Android 共享页面一键授权/开关），自动通过 `UID 2000` UserService 调用与 `scrcpy` 同款的 `DisplayControl`/`SurfaceControl.setDisplayPowerMode(0)`（兼容 Android 9–15+）直接关闭物理屏幕面板供电；<br>• 若未启用 Shizuku 或遇到特定 ROM 限制，自动无缝降级为 1×1 透明悬浮窗将物理背光压低至 `0.4%` 极暗（不影响远端录屏清晰度与无障碍操控），断开时清理并配合 `P3` 自动锁屏。 |
-| **P5** | Windows 端原生集成 USB 安卓真熄屏控制台（`scrcpy` + ADB 助手 + 大陆镜像源） | `flutter/lib/desktop/widgets/scrcpy_usb_dialog.dart`、`flutter/lib/desktop/pages/desktop_home_page.dart` | 在 RustDesk Windows 首页左侧栏直接内置 **「USB 手机熄屏」** 入口：支持**多台安卓设备按序列号（`-s`）独立选择与并发操控**、**自动检测已连接的 RustDesk 远控/真熄屏冲突并提供安全兼容模式**、**单设备防重复拉起与实时错误捕获**；内置 **中国大陆可访问 GitHub 镜像源自动优选 + 自定义镜像 + 实时进度条 + 官方 SHA-256 完整性校验**、**一键 ADB 授予 RustDesk 永久录屏（`PROJECT_MEDIA allow`）** 以及 **一键 USB 激活手机 Shizuku**。 |
+| **P5** | Windows 端原生集成 USB 安卓真熄屏控制台（`scrcpy` + ADB 助手 + 大陆镜像源 + 黑屏盲输解锁/支付密码） | `flutter/lib/desktop/widgets/scrcpy_usb_dialog.dart`、`flutter/lib/desktop/pages/desktop_home_page.dart` | 在 RustDesk Windows 首页左侧栏直接内置 **「USB 手机熄屏」** 入口：支持**多台安卓设备按序列号（`-s`）独立选择与并发操控**、**自动检测已连接的 RustDesk 远控/真熄屏冲突并提供安全兼容模式**、**单设备防重复拉起与实时错误捕获**；内置 **中国大陆可访问 GitHub 镜像源自动优选 + 自定义镜像 + 实时进度条 + 官方 SHA-256 完整性校验**、**一键 ADB 授予永久录屏 / 激活 Shizuku**，以及 **「黑屏盲输密码 / 锁屏解锁」**（掩码临时内存输入、绝不落盘，支持支付黑屏直接逐位 `KEYCODE` 盲输与锁屏一键唤醒上滑解锁）。 |
 | **P6** | Windows 安装/卸载自动唤起 UAC 提权 | `src/ui_interface.rs`、`src/core_main.rs` | 点击「安装」以及执行 `--install`、`--uninstall`、`--silent-install` 等安装器入口时，若当前非管理员权限则**自动唤起系统 UAC 提权对话框**（普通便携模式运行不弹 UAC，取消提权保留当前窗口），彻底消除在 `C:\Windows\Temp` 创建临时目录时因权限不足导致的 `0xD0000022` 安装失败。 |
+| **P7** | Android 端 Shizuku 硬件级真键盘映射（支持锁屏 & 支付黑屏盲敲） | `IDisplayPowerService.aidl`、`DisplayPowerUserService.kt`、`AndroidPrivacyHelper.kt`、`InputService.kt` | 补齐原版 RustDesk 在 Android 13–15 上强依赖无障碍 `InputConnection` 导致**锁屏 PIN、支付宝/微信/银行 `FLAG_SECURE` 支付密码框、安全键盘与游戏/桌面完全映射不进电脑键盘**的痛点：利用已授权的 Shizuku（`UID 2000`）通过 `InputManagerGlobal`/`InputManager.injectInputEvent` 注入硬件级按键并自动归一化小键盘数字键（同时保留中文输入法 `commitText` 兼容，无 Shizuku 时无缝回退原版逻辑）。 |
 | **E4（可选）** | 允许 HTTPS API 保留 `:21114` 端口 | `custom/apply_patches.py --allow-https-21114` | **默认关闭**；仅当你自建 HTTPS API 且必须使用 `21114` 端口时，在手动触发 Workflow 时勾选开启即可。 |
 | **安全保留** | 防暴力破解 Rate Limit、未认证连接上限、防远程篡改 Settings、官方更新检查 | 保持原版未修改 | 确保个人自建客户端不降低任何原版抗攻击能力。 |
 

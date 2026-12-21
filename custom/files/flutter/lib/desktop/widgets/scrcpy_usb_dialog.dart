@@ -1120,6 +1120,289 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
 
+  int? _charToAndroidKeyCode(String ch) {
+    if (ch.length != 1) return null;
+    final code = ch.codeUnitAt(0);
+    if (code >= 48 && code <= 57) {
+      return 7 + (code - 48); // KEYCODE_0 (7) .. KEYCODE_9 (16)
+    }
+    if (code >= 97 && code <= 122) {
+      return 29 + (code - 97); // KEYCODE_A (29) .. KEYCODE_Z (54)
+    }
+    switch (ch) {
+      case ' ':
+        return 62;
+      case '-':
+        return 69;
+      case '=':
+        return 70;
+      case '[':
+        return 71;
+      case ']':
+        return 72;
+      case '\\':
+        return 73;
+      case ';':
+        return 74;
+      case '\'':
+        return 75;
+      case '/':
+        return 76;
+      case ',':
+        return 55;
+      case '.':
+        return 56;
+      default:
+        return null;
+    }
+  }
+
+  String _shellSingleQuote(String s) {
+    return "'${s.replaceAll("'", "'\"'\"'")}'";
+  }
+
+  Future<void> _showAdbBlindInputDialog() async {
+    final scrcpy = await _findScrcpyExe();
+    final adb = _findAdbExe(scrcpy);
+    if (adb == null) {
+      setState(() {
+        _status = '未找到 adb.exe，请先点击「自动下载官方 scrcpy」（内置最新 adb.exe）。';
+      });
+      return;
+    }
+    final device = _selectedDevice;
+    if (device == null || !device.isOnline) {
+      setState(() {
+        _status = '请先连接并选中一台在线 USB/ADB 设备后再使用黑屏盲输密码功能。';
+      });
+      return;
+    }
+
+    final secretCtrl = TextEditingController();
+    String mode = 'payment'; // 'payment' | 'unlock'
+    bool pressEnter = false;
+    bool slowTyping = true;
+    bool showSecret = false;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          void submit() {
+            if (secretCtrl.text.isEmpty) return;
+            Navigator.of(ctx).pop(true);
+          }
+
+          return AlertDialog(
+            title: Row(
+              children: const [
+                Icon(Icons.lock_open_outlined, size: 22),
+                SizedBox(width: 8),
+                Expanded(child: Text('黑屏盲输密码 / 锁屏解锁 (ADB KeyEvent)')),
+              ],
+            ),
+            content: SizedBox(
+              width: 470,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '目标设备：${device.displayName} (-s ${device.serial})',
+                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    value: mode,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: '盲输场景模式',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'payment',
+                        child: Text('支付 / 黑屏密码框直接盲输（不唤醒不上滑，直接发逐位按键）'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'unlock',
+                        child: Text('锁屏一键唤醒解锁（唤醒 → 上滑 → 逐位输入 → 回车）'),
+                      ),
+                    ],
+                    onChanged: (v) {
+                      if (v == null) return;
+                      setModalState(() {
+                        mode = v;
+                        pressEnter = (v == 'unlock');
+                      });
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: secretCtrl,
+                    autofocus: true,
+                    obscureText: !showSecret,
+                    onSubmitted: (_) => submit(),
+                    decoration: InputDecoration(
+                      labelText: mode == 'payment'
+                          ? '输入 6 位支付密码或黑屏输入框内容'
+                          : '输入手机锁屏 PIN 码或密码',
+                      isDense: true,
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        tooltip: showSecret ? '隐藏' : '显示',
+                        icon: Icon(
+                          showSecret ? Icons.visibility_off : Icons.visibility,
+                          size: 18,
+                        ),
+                        onPressed: () =>
+                            setModalState(() => showSecret = !showSecret),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 0,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Checkbox(
+                            value: pressEnter,
+                            onChanged: (v) =>
+                                setModalState(() => pressEnter = v ?? false),
+                          ),
+                          const Text('末尾按回车 (KEYCODE_ENTER)'),
+                        ],
+                      ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Checkbox(
+                            value: slowTyping,
+                            onChanged: (v) =>
+                                setModalState(() => slowTyping = v ?? true),
+                          ),
+                          const Text('逐键间隔 80ms（防安全键盘漏键）'),
+                        ],
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '🔒 采用实测可用的逐位底层按键码（数字 0-9 直接发送 KEYCODE 7-16，绕过 FLAG_SECURE 黑屏与国产安全键盘拦截）；密码仅在内存中临时转换，发完立刻清空，绝不落盘或写入日志。',
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('取消'),
+              ),
+              ElevatedButton.icon(
+                onPressed: submit,
+                icon: const Icon(Icons.send, size: 16),
+                label: Text(mode == 'unlock' ? '一键解锁手机' : '立即盲输发送'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    final secret = secretCtrl.text;
+    secretCtrl.clear();
+    Future<void>.delayed(const Duration(milliseconds: 300), secretCtrl.dispose);
+
+    if (confirmed != true || secret.isEmpty || !mounted) return;
+
+    final cmds = <String>[];
+    if (mode == 'unlock') {
+      cmds.add('input keyevent 224');
+      cmds.add('sleep 0.4');
+      cmds.add('input swipe 500 1800 500 600 300');
+      cmds.add('sleep 0.5');
+    }
+
+    final keyBatch = <int>[];
+    void flushBatch() {
+      if (keyBatch.isEmpty) return;
+      if (slowTyping) {
+        for (int i = 0; i < keyBatch.length; i++) {
+          cmds.add('input keyevent ${keyBatch[i]}');
+          if (i + 1 < keyBatch.length) {
+            cmds.add('sleep 0.08');
+          }
+        }
+      } else {
+        cmds.add('input keyevent ${keyBatch.join(' ')}');
+      }
+      keyBatch.clear();
+    }
+
+    for (int i = 0; i < secret.length; i++) {
+      final ch = secret[i];
+      final kc = _charToAndroidKeyCode(ch);
+      if (kc != null) {
+        keyBatch.add(kc);
+      } else {
+        flushBatch();
+        cmds.add('input text ${_shellSingleQuote(ch)}');
+        if (slowTyping && i + 1 < secret.length) {
+          cmds.add('sleep 0.08');
+        }
+      }
+    }
+    flushBatch();
+
+    if (pressEnter) {
+      if (slowTyping) cmds.add('sleep 0.1');
+      cmds.add('input keyevent 66');
+    }
+
+    final shellScript = cmds.join('; ');
+    final charCount = secret.length;
+    final actionLabel = mode == 'unlock' ? '锁屏唤醒盲输解锁' : '黑屏密码框逐位盲输';
+
+    setState(() {
+      _busy = true;
+      _downloadProgress = null;
+      _status = '正在对 ${device.displayName} 执行：$actionLabel（共 $charCount 位，不记录明文）...';
+    });
+
+    try {
+      final res = await Process.run(
+        adb,
+        ['-s', device.serial, 'shell', shellScript],
+        workingDirectory: File(adb).parent.path,
+        stdoutEncoding: const Utf8Codec(allowMalformed: true),
+        stderrEncoding: const Utf8Codec(allowMalformed: true),
+      ).timeout(const Duration(seconds: 20));
+      final errOut = res.stderr.toString().trim();
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _status = res.exitCode == 0
+              ? '✅ [${device.displayName}] $actionLabel 已完成（安全发送 $charCount 位按键，未留存任何明文）。'
+              : '⚠️ [${device.displayName}] $actionLabel 返回码 ${res.exitCode}${errOut.isNotEmpty ? '：\n$errOut' : '（小米手机请确认开发者选项已开启「USB 调试（安全设置）」）'}';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _status = '[${device.displayName}] $actionLabel 执行失败：$e';
+        });
+      }
+    }
+  }
+
   Future<void> _runAdbHelper(String label, List<String> adbArgs) async {
     final scrcpy = await _findScrcpyExe();
     final adb = _findAdbExe(scrcpy);
@@ -1413,6 +1696,13 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
                             ),
                     icon: const Icon(Icons.bolt, size: 16),
                     label: const Text('一键激活手机 Shizuku'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: (_busy || selected == null || !selected.isOnline)
+                        ? null
+                        : _showAdbBlindInputDialog,
+                    icon: const Icon(Icons.lock_open_outlined, size: 16),
+                    label: const Text('黑屏盲输密码 / 锁屏解锁'),
                   ),
                 ],
               ),
