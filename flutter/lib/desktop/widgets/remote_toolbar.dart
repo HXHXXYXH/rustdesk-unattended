@@ -21,6 +21,7 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
+import '../../common/widgets/blind_overlay.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
 import 'package:flutter_hbb/utils/scale.dart';
@@ -818,6 +819,9 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     if (!isWebDesktop) {
       toolbarItems.add(_MobileActionMenu(ffi: widget.ffi));
     }
+    if (!isWeb) {
+      toolbarItems.add(_BlindOverlayMenu(id: widget.id, ffi: widget.ffi));
+    }
 
     toolbarItems.add(Obx(() {
       final privacyModeState = PrivacyModeState.find(widget.id);
@@ -977,6 +981,38 @@ class _MobileActionMenu extends StatelessWidget {
               ? _ToolbarTheme.hoverBlueColor
               : _ToolbarTheme.hoverInactiveColor,
         ));
+  }
+}
+
+class _BlindOverlayMenu extends StatelessWidget {
+  final String id;
+  final FFI ffi;
+  const _BlindOverlayMenu({Key? key, required this.id, required this.ffi})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final state = BlindOverlayManager.instance.session(id);
+    return Obx(() {
+      final active = state.visible.isTrue;
+      return _IconMenuButton(
+        icon: SizedBox(
+          width: _ToolbarTheme.buttonSize,
+          height: _ToolbarTheme.buttonSize,
+          child: const Icon(
+            Icons.crop_free,
+            color: Colors.white,
+            size: 17,
+          ),
+        ),
+        tooltip: '黑屏盲操定位框 (上传参考截图)',
+        onPressed: state.toggleVisibility,
+        color: active ? _ToolbarTheme.blueColor : _ToolbarTheme.inactiveColor,
+        hoverColor: active
+            ? _ToolbarTheme.hoverBlueColor
+            : _ToolbarTheme.hoverInactiveColor,
+      );
+    });
   }
 }
 

@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
+import '../../common/widgets/blind_overlay.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
@@ -677,6 +678,9 @@ class _RemotePageState extends State<RemotePage>
     _ffi.inputModel.onRelativeMouseModeDisabled = null;
     // Relative mouse mode cleanup is centralized in FFI.close(closeSession: ...).
     _ffi.textureModel.onRemotePageDispose(closeSession);
+    if (closeSession) {
+      BlindOverlayManager.instance.disposeSession(widget.id);
+    }
     if (closeSession && !isMacOS) {
       // ensure we leave this session, this is a double check
       // enterOrLeave() is already called previously in _releaseMacOSRemoteInput() for macOS.
@@ -782,6 +786,11 @@ class _RemotePageState extends State<RemotePage>
                             ));
                       }
                     }(),
+              if (!isWeb)
+                BlindOverlayLayer(
+                  id: widget.id,
+                  ffi: _ffi,
+                ),
               // Use Overlay to enable rebuild every time on menu button click.
               // Hide toolbar when relative mouse mode is active to prevent
               // cursor from escaping to toolbar area.

@@ -740,6 +740,7 @@ jobs:
             echo "  - \`P5\`：Windows 首页原生集成「USB 手机熄屏」控制台（多设备 \`-s\` 独立选控、RustDesk 活跃远控/熄屏冲突检测、大陆高速镜像源自动故障切换 + SHA-256 校验、一键 ADB 永久录屏/激活 Shizuku + **黑屏盲输支付/锁屏密码解锁**）"
             echo "  - \`P6\`：Windows 安装/卸载/静默安装自动唤起 UAC 管理员提权，彻底解决非管理员环境下 \`C:\\Windows\\Temp\` 权限不足导致的 \`0xD0000022\` 安装失败"
             echo "  - \`P7\`：Android 端 Shizuku 硬件级真键盘映射（\`UID 2000 InputManager.injectInputEvent\` + 小键盘归一化），彻底解决 Android 13–15 锁屏黑屏输 PIN、支付宝/微信/银行支付黑屏输密码及任意界面电脑键盘映射不进去的问题（保留中文输入法兼容）"
+            echo "  - \`P8\`：免 ADB / 免 Shizuku 黑屏盲操参考截图与定位框（Desktop 工具栏与 Mobile 更多菜单双端内置）：支持上传锁屏/支付页参考截图并自动 1:1 贴合远端画面，提供拖拽移动、四角缩放、1:1 全屏/下半屏键盘一键对齐、3×4 九宫格标尺、透明度调节与多预设本地保存，一键「锁定透传盲操」后 100% 透传点击直达黑屏，彻底兜底 ADB 掉线场景"
             if [ "${{ needs.resolve.outputs.allow_https_21114 }}" = "true" ]; then
               echo "  - \`E4\`（可选已开启）：允许 HTTPS API Server 保留 \`:21114\` 端口"
             fi
@@ -759,6 +760,7 @@ jobs:
             echo "  - \`P5\`: Windows integrated USB Android privacy console (multi-device \`-s\` selector, active RustDesk/scrcpy conflict guard, Mainland China mirrors + SHA-256 verification, 1-click ADB \`PROJECT_MEDIA\`/Shizuku + masked ADB KeyEvent blind unlock/payment PIN input)"
             echo "  - \`P6\`: Windows installer/uninstaller auto-UAC elevation (\`runas\`) before staging in \`C:\\Windows\\Temp\`, fixing \`0xD0000022\` access-denied failures"
             echo "  - \`P7\`: Android Shizuku hardware keyboard injection (\`UID 2000 InputManager.injectInputEvent\` + numpad normalization), enabling direct PC keyboard & numpad input on Android 13-15 lock screen PIN pads, FLAG_SECURE payment screens, and apps without InputConnection (while keeping Chinese IME text intact)"
+            echo "  - \`P8\`: Zero-ADB/zero-Shizuku blind-operation reference screenshot & positioning box (Desktop toolbar + Mobile More menu): upload a local lock/payment screen screenshot auto-aligned 1:1 to live remote display bounds, drag/4-corner-resize positioning frame with 3x4 keypad grid, opacity slider & saved presets, then lock into 100% click-through (\`IgnorePointer\`) mode so touches pass directly to FLAG_SECURE black screens even if ADB drops"
             if [ "${{ needs.resolve.outputs.allow_https_21114 }}" = "true" ]; then
               echo "  - \`E4\` (optional enabled): Preserve explicit \`:21114\` port on HTTPS API URLs"
             fi

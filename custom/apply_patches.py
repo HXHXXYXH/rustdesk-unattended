@@ -29,6 +29,12 @@ and preserving official update check):
           via `InputManagerGlobal`/`InputManager.injectInputEvent` as UID 2000 + numpad normalization),
           fixing PC keyboard & numpad input on Android 13-15 lock screen PIN pads, Alipay/WeChat/bank
           FLAG_SECURE payment screens, and apps without an Accessibility InputConnection.
+ 11. [P8] Zero-ADB blind-operation screenshot overlay & positioning box (`BlindOverlayLayer` in both
+          Desktop & Mobile remote sessions): upload a local reference screenshot (lock screen / payment
+          keypad), auto-align 1:1 to live `CanvasModel` display bounds with draggable/4-corner-resizable
+          positioning frame + 3x4 keypad grid + opacity slider + saved presets, then lock into 100%
+          click-through `IgnorePointer` mode so taps pass straight to the black remote screen even when
+          ADB and Shizuku are both unavailable.
 """
 
 import argparse
@@ -129,6 +135,12 @@ def main() -> int:
         custom_dir,
         "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/AndroidPrivacyHelper.kt",
         "P4-file-android-privacy-helper",
+    )
+    install_file(
+        root,
+        custom_dir,
+        "flutter/lib/common/widgets/blind_overlay.dart",
+        "P8-file-blind-overlay",
     )
 
     # 1a. [B1] Android Start service button: bypass 12s ScamWarningDialog
@@ -1145,6 +1157,279 @@ pub fn goto_install() {
                 }
             }
         }""",
+    )
+
+    # 11. [P8] Zero-ADB blind-operation screenshot overlay & positioning box (Desktop & Mobile)
+    patch_file(
+        root,
+        "flutter/lib/desktop/widgets/remote_toolbar.dart",
+        "P8-desktop-toolbar-import",
+        """import '../../common/shared_state.dart';
+import './popup_menu.dart';""",
+        """import '../../common/shared_state.dart';
+import '../../common/widgets/blind_overlay.dart';
+import './popup_menu.dart';""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/desktop/widgets/remote_toolbar.dart",
+        "P8-desktop-toolbar-slot",
+        """    if (!isWebDesktop) {
+      toolbarItems.add(_MobileActionMenu(ffi: widget.ffi));
+    }""",
+        """    if (!isWebDesktop) {
+      toolbarItems.add(_MobileActionMenu(ffi: widget.ffi));
+    }
+    if (!isWeb) {
+      toolbarItems.add(_BlindOverlayMenu(id: widget.id, ffi: widget.ffi));
+    }""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/desktop/widgets/remote_toolbar.dart",
+        "P8-desktop-toolbar-widget",
+        """class _MobileActionMenu extends StatelessWidget {
+  final FFI ffi;
+  const _MobileActionMenu({Key? key, required this.ffi}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (!ffi.ffiModel.isPeerAndroid) return Offstage();
+    return Obx(() => _IconMenuButton(
+          assetName: 'assets/actions_mobile.svg',
+          tooltip: 'Mobile Actions',
+          onPressed: () => ffi.dialogManager.setMobileActionsOverlayVisible(
+              !ffi.dialogManager.mobileActionsOverlayVisible.value),
+          color: ffi.dialogManager.mobileActionsOverlayVisible.isTrue
+              ? _ToolbarTheme.blueColor
+              : _ToolbarTheme.inactiveColor,
+          hoverColor: ffi.dialogManager.mobileActionsOverlayVisible.isTrue
+              ? _ToolbarTheme.hoverBlueColor
+              : _ToolbarTheme.hoverInactiveColor,
+        ));
+  }
+}""",
+        """class _MobileActionMenu extends StatelessWidget {
+  final FFI ffi;
+  const _MobileActionMenu({Key? key, required this.ffi}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (!ffi.ffiModel.isPeerAndroid) return Offstage();
+    return Obx(() => _IconMenuButton(
+          assetName: 'assets/actions_mobile.svg',
+          tooltip: 'Mobile Actions',
+          onPressed: () => ffi.dialogManager.setMobileActionsOverlayVisible(
+              !ffi.dialogManager.mobileActionsOverlayVisible.value),
+          color: ffi.dialogManager.mobileActionsOverlayVisible.isTrue
+              ? _ToolbarTheme.blueColor
+              : _ToolbarTheme.inactiveColor,
+          hoverColor: ffi.dialogManager.mobileActionsOverlayVisible.isTrue
+              ? _ToolbarTheme.hoverBlueColor
+              : _ToolbarTheme.hoverInactiveColor,
+        ));
+  }
+}
+
+class _BlindOverlayMenu extends StatelessWidget {
+  final String id;
+  final FFI ffi;
+  const _BlindOverlayMenu({Key? key, required this.id, required this.ffi})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final state = BlindOverlayManager.instance.session(id);
+    return Obx(() {
+      final active = state.visible.isTrue;
+      return _IconMenuButton(
+        icon: SizedBox(
+          width: _ToolbarTheme.buttonSize,
+          height: _ToolbarTheme.buttonSize,
+          child: const Icon(
+            Icons.crop_free,
+            color: Colors.white,
+            size: 17,
+          ),
+        ),
+        tooltip: '黑屏盲操定位框 (上传参考截图)',
+        onPressed: state.toggleVisibility,
+        color: active ? _ToolbarTheme.blueColor : _ToolbarTheme.inactiveColor,
+        hoverColor: active
+            ? _ToolbarTheme.hoverBlueColor
+            : _ToolbarTheme.hoverInactiveColor,
+      );
+    });
+  }
+}""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/desktop/pages/remote_page.dart",
+        "P8-desktop-remote-import",
+        """import '../../consts.dart';
+import '../../common/widgets/overlay.dart';""",
+        """import '../../consts.dart';
+import '../../common/widgets/blind_overlay.dart';
+import '../../common/widgets/overlay.dart';""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/desktop/pages/remote_page.dart",
+        "P8-desktop-remote-dispose",
+        """    _ffi.textureModel.onRemotePageDispose(closeSession);""",
+        """    _ffi.textureModel.onRemotePageDispose(closeSession);
+    if (closeSession) {
+      BlindOverlayManager.instance.disposeSession(widget.id);
+    }""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/desktop/pages/remote_page.dart",
+        "P8-desktop-remote-layer",
+        """              // Use Overlay to enable rebuild every time on menu button click.""",
+        """              if (!isWeb)
+                BlindOverlayLayer(
+                  id: widget.id,
+                  ffi: _ffi,
+                ),
+              // Use Overlay to enable rebuild every time on menu button click.""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/mobile/pages/remote_page.dart",
+        "P8-mobile-remote-import",
+        """import '../../common.dart';
+import '../../common/widgets/overlay.dart';""",
+        """import '../../common.dart';
+import '../../common/widgets/blind_overlay.dart';
+import '../../common/widgets/overlay.dart';""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/mobile/pages/remote_page.dart",
+        "P8-mobile-remote-dispose",
+        """    removeSharedStates(widget.id);""",
+        """    removeSharedStates(widget.id);
+    BlindOverlayManager.instance.disposeSession(widget.id);""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/mobile/pages/remote_page.dart",
+        "P8-mobile-remote-layer",
+        """  Widget withKeyHelpTools(Widget body) => Stack(children: [
+        Positioned.fill(child: body),
+        Obx(() {""",
+        """  Widget withKeyHelpTools(Widget body) => Stack(children: [
+        Positioned.fill(child: body),
+        if (!isWeb)
+          BlindOverlayLayer(
+            id: widget.id,
+            ffi: gFFI,
+            isMobileView: true,
+          ),
+        Obx(() {""",
+    )
+
+    patch_file(
+        root,
+        "flutter/lib/mobile/pages/remote_page.dart",
+        "P8-mobile-remote-menu",
+        """    final List<PopupMenuEntry<int>> more = [
+      ...mobileActionMenus
+          .asMap()
+          .entries
+          .map((e) =>
+              PopupMenuItem<int>(child: e.value.getChild(), value: e.key))
+          .toList(),
+      if (mobileActionMenus.isNotEmpty) PopupMenuDivider(),
+      ...menus
+          .asMap()
+          .entries
+          .map((e) => PopupMenuItem<int>(
+              child: e.value.getChild(),
+              value: e.key + mobileActionMenus.length))
+          .toList(),
+    ];
+    () async {
+      var index = await showMenu(
+        context: context,
+        position: RelativeRect.fromLTRB(x, y, x, y),
+        items: more,
+        elevation: 8,
+      );
+      if (index != null) {
+        if (index < mobileActionMenus.length) {
+          mobileActionMenus[index].onPressed?.call();
+        } else if (index < mobileActionMenus.length + more.length) {
+          menus[index - mobileActionMenus.length].onPressed?.call();
+        }
+      }
+    }();""",
+        """    final blindOverlayMenus = isWeb
+        ? <TTextMenu>[]
+        : [
+            TTextMenu(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.crop_free, size: 18),
+                  const SizedBox(width: 8),
+                  Text(BlindOverlayManager.instance
+                          .session(id)
+                          .visible
+                          .isTrue
+                      ? '隐藏黑屏盲操定位框'
+                      : '黑屏盲操定位框 (上传截图)'),
+                ],
+              ),
+              onPressed: () {
+                setState(() => _showEdit = false);
+                BlindOverlayManager.instance.session(id).toggleVisibility();
+              },
+            ),
+          ];
+    final leadingMenus = [...blindOverlayMenus, ...mobileActionMenus];
+
+    final List<PopupMenuEntry<int>> more = [
+      ...leadingMenus
+          .asMap()
+          .entries
+          .map((e) =>
+              PopupMenuItem<int>(child: e.value.getChild(), value: e.key))
+          .toList(),
+      if (leadingMenus.isNotEmpty) PopupMenuDivider(),
+      ...menus
+          .asMap()
+          .entries
+          .map((e) => PopupMenuItem<int>(
+              child: e.value.getChild(),
+              value: e.key + leadingMenus.length))
+          .toList(),
+    ];
+    () async {
+      var index = await showMenu(
+        context: context,
+        position: RelativeRect.fromLTRB(x, y, x, y),
+        items: more,
+        elevation: 8,
+      );
+      if (index != null) {
+        if (index < leadingMenus.length) {
+          leadingMenus[index].onPressed?.call();
+        } else if (index < leadingMenus.length + menus.length) {
+          menus[index - leadingMenus.length].onPressed?.call();
+        }
+      }
+    }();""",
     )
 
     # Optional [E4]: Keep :21114 port on https:// API URLs

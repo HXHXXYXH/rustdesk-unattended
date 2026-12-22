@@ -15,6 +15,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
+import '../../common/widgets/blind_overlay.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/remote_input.dart';
@@ -217,6 +218,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WakelockManager.disable(_uniqueKey);
     await keyboardSubscription.cancel();
     removeSharedStates(widget.id);
+    BlindOverlayManager.instance.disposeSession(widget.id);
     // `on_voice_call_closed` should be called when the connection is ended.
     // The inner logic of `on_voice_call_closed` will check if the voice call is active.
     // Only one client is considered here for now.
@@ -719,6 +721,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   // stack. The mouse-mode virtual mouse stays inside the region: see getBodyForMobile.
   Widget withKeyHelpTools(Widget body) => Stack(children: [
         Positioned.fill(child: body),
+        if (!isWeb)
+          BlindOverlayLayer(
+            id: widget.id,
+            ffi: gFFI,
+            isMobileView: true,
+          ),
         Obx(() {
           final chatKeyboardRequested =
               gFFI.chatModel.softKeyboardRequested.value;
@@ -843,20 +851,45 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final mobileActionMenus = _getMobileActionMenus();
     final menus = toolbarControls(context, id, gFFI);
 
+    final blindOverlayMenus = isWeb
+        ? <TTextMenu>[]
+        : [
+            TTextMenu(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.crop_free, size: 18),
+                  const SizedBox(width: 8),
+                  Text(BlindOverlayManager.instance
+                          .session(id)
+                          .visible
+                          .isTrue
+                      ? '隐藏黑屏盲操定位框'
+                      : '黑屏盲操定位框 (上传截图)'),
+                ],
+              ),
+              onPressed: () {
+                setState(() => _showEdit = false);
+                BlindOverlayManager.instance.session(id).toggleVisibility();
+              },
+            ),
+          ];
+    final leadingMenus = [...blindOverlayMenus, ...mobileActionMenus];
+
     final List<PopupMenuEntry<int>> more = [
-      ...mobileActionMenus
+      ...leadingMenus
           .asMap()
           .entries
           .map((e) =>
               PopupMenuItem<int>(child: e.value.getChild(), value: e.key))
           .toList(),
-      if (mobileActionMenus.isNotEmpty) PopupMenuDivider(),
+      if (leadingMenus.isNotEmpty) PopupMenuDivider(),
       ...menus
           .asMap()
           .entries
           .map((e) => PopupMenuItem<int>(
               child: e.value.getChild(),
-              value: e.key + mobileActionMenus.length))
+              value: e.key + leadingMenus.length))
           .toList(),
     ];
     () async {
@@ -867,10 +900,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         elevation: 8,
       );
       if (index != null) {
-        if (index < mobileActionMenus.length) {
-          mobileActionMenus[index].onPressed?.call();
-        } else if (index < mobileActionMenus.length + more.length) {
-          menus[index - mobileActionMenus.length].onPressed?.call();
+        if (index < leadingMenus.length) {
+          leadingMenus[index].onPressed?.call();
+        } else if (index < leadingMenus.length + menus.length) {
+          menus[index - leadingMenus.length].onPressed?.call();
         }
       }
     }();
