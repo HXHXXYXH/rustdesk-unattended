@@ -1,9 +1,622 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' hide Size;
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher_string.dart';
+
+// ---------------------------------------------------------------------------
+// Native Win32 CreateProcessW(CREATE_NO_WINDOW) helper:
+// Completely prevents flashing Windows Terminal / conhost black boxes on
+// adb.exe & powershell.exe, AND prevents scrcpy.exe (SUBSYSTEM:CONSOLE) from
+// opening a permanent black console window while keeping its SDL2 GUI window
+// fully visible and cleanly closeable via WM_CLOSE (--power-off-on-close).
+// ---------------------------------------------------------------------------
+
+final class _WinSecurityAttributes extends Struct {
+  @Uint32()
+  external int nLength;
+  external Pointer<Void> lpSecurityDescriptor;
+  @Int32()
+  external int bInheritHandle;
+}
+
+final class _WinProcessInformation extends Struct {
+  @IntPtr()
+  external int hProcess;
+  @IntPtr()
+  external int hThread;
+  @Uint32()
+  external int dwProcessId;
+  @Uint32()
+  external int dwThreadId;
+}
+
+final class _WinStartupInfoW extends Struct {
+  @Uint32()
+  external int cb;
+  external Pointer<Utf16> lpReserved;
+  external Pointer<Utf16> lpDesktop;
+  external Pointer<Utf16> lpTitle;
+  @Uint32()
+  external int dwX;
+  @Uint32()
+  external int dwY;
+  @Uint32()
+  external int dwXSize;
+  @Uint32()
+  external int dwYSize;
+  @Uint32()
+  external int dwXCountChars;
+  @Uint32()
+  external int dwYCountChars;
+  @Uint32()
+  external int dwFillAttribute;
+  @Uint32()
+  external int dwFlags;
+  @Uint16()
+  external int wShowWindow;
+  @Uint16()
+  external int cbReserved2;
+  external Pointer<Uint8> lpReserved2;
+  @IntPtr()
+  external int hStdInput;
+  @IntPtr()
+  external int hStdOutput;
+  @IntPtr()
+  external int hStdError;
+}
+
+typedef _CreateFileWNative = IntPtr Function(
+  Pointer<Utf16>,
+  Uint32,
+  Uint32,
+  Pointer<_WinSecurityAttributes>,
+  Uint32,
+  Uint32,
+  IntPtr,
+);
+typedef _CreateFileWDart = int Function(
+  Pointer<Utf16>,
+  int,
+  int,
+  Pointer<_WinSecurityAttributes>,
+  int,
+  int,
+  int,
+);
+
+typedef _CreateProcessWNative = Int32 Function(
+  Pointer<Utf16>,
+  Pointer<Utf16>,
+  Pointer<Void>,
+  Pointer<Void>,
+  Int32,
+  Uint32,
+  Pointer<Void>,
+  Pointer<Utf16>,
+  Pointer<_WinStartupInfoW>,
+  Pointer<_WinProcessInformation>,
+);
+typedef _CreateProcessWDart = int Function(
+  Pointer<Utf16>,
+  Pointer<Utf16>,
+  Pointer<Void>,
+  Pointer<Void>,
+  int,
+  int,
+  Pointer<Void>,
+  Pointer<Utf16>,
+  Pointer<_WinStartupInfoW>,
+  Pointer<_WinProcessInformation>,
+);
+
+typedef _WaitForSingleObjectNative = Uint32 Function(IntPtr, Uint32);
+typedef _WaitForSingleObjectDart = int Function(int, int);
+
+typedef _GetExitCodeProcessNative = Int32 Function(IntPtr, Pointer<Uint32>);
+typedef _GetExitCodeProcessDart = int Function(int, Pointer<Uint32>);
+
+typedef _TerminateProcessNative = Int32 Function(IntPtr, Uint32);
+typedef _TerminateProcessDart = int Function(int, int);
+
+typedef _CloseHandleNative = Int32 Function(IntPtr);
+typedef _CloseHandleDart = int Function(int);
+
+typedef _GetLastErrorNative = Uint32 Function();
+typedef _GetLastErrorDart = int Function();
+
+typedef _FindWindowWNative = IntPtr Function(Pointer<Utf16>, Pointer<Utf16>);
+typedef _FindWindowWDart = int Function(Pointer<Utf16>, Pointer<Utf16>);
+
+typedef _PostMessageWNative = Int32 Function(IntPtr, Uint32, IntPtr, IntPtr);
+typedef _PostMessageWDart = int Function(int, int, int, int);
+
+class _HiddenRunResult {
+  final int exitCode;
+  final String stdout;
+  final String stderr;
+
+  const _HiddenRunResult({
+    required this.exitCode,
+    required this.stdout,
+    required this.stderr,
+  });
+}
+
+class _WinChildHandle {
+  final int _hProcess;
+  final int pid;
+  final String windowTitle;
+  final String logFilePath;
+  final Completer<int> _exitCompleter = Completer<int>();
+  Timer? _pollTimer;
+  bool _closed = false;
+
+  _WinChildHandle({
+    required int hProcess,
+    required this.pid,
+    required this.windowTitle,
+    required this.logFilePath,
+  }) : _hProcess = hProcess {
+    _pollTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      _checkExited();
+    });
+  }
+
+  Future<int> get exitCode => _exitCompleter.future;
+
+  bool _checkExited() {
+    if (_closed) return true;
+    final waitRes = _WinHiddenProcess._waitForSingleObject(_hProcess, 0);
+    if (waitRes == _WinHiddenProcess._waitObject0) {
+      final code = _WinHiddenProcess._readExitCode(_hProcess);
+      _closeNativeHandle();
+      if (!_exitCompleter.isCompleted) {
+        _exitCompleter.complete(code);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  List<String> readRecentLogs() {
+    try {
+      final f = File(logFilePath);
+      if (!f.existsSync()) return const [];
+      final raw = const Utf8Decoder(allowMalformed: true)
+          .convert(f.readAsBytesSync());
+      final lines = raw
+          .split(RegExp(r'\r?\n'))
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      if (lines.length > 20) {
+        return lines.sublist(lines.length - 20);
+      }
+      return lines;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> stopGracefully() async {
+    if (_closed) return;
+    // Try sending WM_CLOSE to scrcpy's SDL2 window first so --power-off-on-close runs cleanly.
+    if (windowTitle.isNotEmpty) {
+      _WinHiddenProcess._postCloseByTitle(windowTitle);
+      final deadline = DateTime.now().add(const Duration(milliseconds: 900));
+      while (!_closed && DateTime.now().isBefore(deadline)) {
+        if (_checkExited()) return;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+    if (!_closed) {
+      _WinHiddenProcess._terminateProcess(_hProcess, 1);
+      _closeNativeHandle();
+      if (!_exitCompleter.isCompleted) {
+        _exitCompleter.complete(1);
+      }
+    }
+  }
+
+  void _closeNativeHandle() {
+    if (_closed) return;
+    _closed = true;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _WinHiddenProcess._closeHandle(_hProcess);
+    // Clean up temporary log file after brief delay so exit handler can inspect it first.
+    Future<void>.delayed(const Duration(seconds: 2), () {
+      try {
+        final f = File(logFilePath);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    });
+  }
+}
+
+class _WinHiddenProcess {
+  static const int _genericRead = 0x80000000;
+  static const int _genericWrite = 0x40000000;
+  static const int _fileShareAll = 0x00000001 | 0x00000002 | 0x00000004;
+  static const int _createAlways = 2;
+  static const int _openExisting = 3;
+  static const int _fileAttributeNormal = 0x00000080;
+  static const int _startfUseShowWindow = 0x00000001;
+  static const int _startfUseStdHandles = 0x00000100;
+  static const int _swHide = 0;
+  static const int _createNoWindow = 0x08000000;
+  static const int _waitObject0 = 0x00000000;
+  static const int _wmClose = 0x0010;
+
+  static int _seq = 0;
+  static bool _loaded = false;
+  static late final _CreateFileWDart _createFileW;
+  static late final _CreateProcessWDart _createProcessW;
+  static late final _WaitForSingleObjectDart _waitForSingleObject;
+  static late final _GetExitCodeProcessDart _getExitCodeProcess;
+  static late final _TerminateProcessDart _terminateProcess;
+  static late final _CloseHandleDart _closeHandle;
+  static late final _GetLastErrorDart _getLastError;
+  static late final _FindWindowWDart _findWindowW;
+  static late final _PostMessageWDart _postMessageW;
+
+  static void _ensureLoaded() {
+    if (_loaded) return;
+    final k32 = DynamicLibrary.open('kernel32.dll');
+    _createFileW = k32
+        .lookup<NativeFunction<_CreateFileWNative>>('CreateFileW')
+        .asFunction();
+    _createProcessW = k32
+        .lookup<NativeFunction<_CreateProcessWNative>>('CreateProcessW')
+        .asFunction();
+    _waitForSingleObject = k32
+        .lookup<NativeFunction<_WaitForSingleObjectNative>>(
+            'WaitForSingleObject')
+        .asFunction();
+    _getExitCodeProcess = k32
+        .lookup<NativeFunction<_GetExitCodeProcessNative>>('GetExitCodeProcess')
+        .asFunction();
+    _terminateProcess = k32
+        .lookup<NativeFunction<_TerminateProcessNative>>('TerminateProcess')
+        .asFunction();
+    _closeHandle = k32
+        .lookup<NativeFunction<_CloseHandleNative>>('CloseHandle')
+        .asFunction();
+    _getLastError = k32
+        .lookup<NativeFunction<_GetLastErrorNative>>('GetLastError')
+        .asFunction();
+    final u32 = DynamicLibrary.open('user32.dll');
+    _findWindowW = u32
+        .lookup<NativeFunction<_FindWindowWNative>>('FindWindowW')
+        .asFunction();
+    _postMessageW = u32
+        .lookup<NativeFunction<_PostMessageWNative>>('PostMessageW')
+        .asFunction();
+    _loaded = true;
+  }
+
+  static String _quoteArg(String arg) {
+    if (arg.isEmpty) return '""';
+    final needsQuotes =
+        arg.contains(RegExp(r'[\s"\t\r\n]'));
+    if (!needsQuotes) return arg;
+    final sb = StringBuffer('"');
+    int backslashes = 0;
+    for (int i = 0; i < arg.length; i++) {
+      final ch = arg[i];
+      if (ch == '\\') {
+        backslashes++;
+      } else if (ch == '"') {
+        sb.write('\\' * (backslashes * 2 + 1));
+        sb.write('"');
+        backslashes = 0;
+      } else {
+        if (backslashes > 0) {
+          sb.write('\\' * backslashes);
+          backslashes = 0;
+        }
+        sb.write(ch);
+      }
+    }
+    if (backslashes > 0) {
+      sb.write('\\' * (backslashes * 2));
+    }
+    sb.write('"');
+    return sb.toString();
+  }
+
+  static String _buildCommandLine(String executable, List<String> args) {
+    final parts = <String>[
+      '"${executable.replaceAll('"', '')}"',
+      ...args.map(_quoteArg),
+    ];
+    return parts.join(' ');
+  }
+
+  static int _openInheritableFile(
+    String path,
+    int desiredAccess,
+    int creationDisposition,
+    Pointer<_WinSecurityAttributes> sa,
+  ) {
+    final pPath = path.toNativeUtf16();
+    try {
+      return _createFileW(
+        pPath,
+        desiredAccess,
+        _fileShareAll,
+        sa,
+        creationDisposition,
+        _fileAttributeNormal,
+        0,
+      );
+    } finally {
+      calloc.free(pPath);
+    }
+  }
+
+  static bool _isValidHandle(int h) => h != 0 && h != -1;
+
+  static int _readExitCode(int hProcess) {
+    final codePtr = calloc<Uint32>();
+    try {
+      final ok = _getExitCodeProcess(hProcess, codePtr);
+      return ok != 0 ? codePtr.value : -1;
+    } finally {
+      calloc.free(codePtr);
+    }
+  }
+
+  static void _postCloseByTitle(String title) {
+    _ensureLoaded();
+    final pTitle = title.toNativeUtf16();
+    try {
+      final hwnd = _findWindowW(nullptr, pTitle);
+      if (hwnd != 0) {
+        _postMessageW(hwnd, _wmClose, 0, 0);
+      }
+    } finally {
+      calloc.free(pTitle);
+    }
+  }
+
+  static String _nextTempPath(String tag) {
+    _seq++;
+    final tmp = Platform.environment['TEMP'] ??
+        Platform.environment['TMP'] ??
+        Directory.systemTemp.path;
+    return '$tmp\\rd_${tag}_${DateTime.now().millisecondsSinceEpoch}_$_seq.tmp';
+  }
+
+  /// Runs a short-lived console executable (adb.exe / powershell.exe) with
+  /// CREATE_NO_WINDOW + SW_HIDE so zero black boxes flash on screen.
+  static Future<_HiddenRunResult> runHidden(
+    String executable,
+    List<String> args, {
+    String? workingDirectory,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    _ensureLoaded();
+    final outPath = _nextTempPath('out');
+    final errPath = _nextTempPath('err');
+
+    final sa = calloc<_WinSecurityAttributes>();
+    final si = calloc<_WinStartupInfoW>();
+    final pi = calloc<_WinProcessInformation>();
+    final pCmd = _buildCommandLine(executable, args).toNativeUtf16();
+    final pWorkDir =
+        (workingDirectory != null && workingDirectory.isNotEmpty)
+            ? workingDirectory.toNativeUtf16()
+            : nullptr;
+
+    int hIn = -1;
+    int hOut = -1;
+    int hErr = -1;
+    int hProcess = 0;
+
+    try {
+      sa.ref.nLength = sizeOf<_WinSecurityAttributes>();
+      sa.ref.lpSecurityDescriptor = nullptr;
+      sa.ref.bInheritHandle = 1;
+
+      hIn = _openInheritableFile('NUL', _genericRead, _openExisting, sa);
+      hOut = _openInheritableFile(outPath, _genericWrite, _createAlways, sa);
+      hErr = _openInheritableFile(errPath, _genericWrite, _createAlways, sa);
+
+      si.ref.cb = sizeOf<_WinStartupInfoW>();
+      si.ref.dwFlags = _startfUseStdHandles | _startfUseShowWindow;
+      si.ref.wShowWindow = _swHide;
+      si.ref.hStdInput = _isValidHandle(hIn) ? hIn : 0;
+      si.ref.hStdOutput = _isValidHandle(hOut) ? hOut : 0;
+      si.ref.hStdError = _isValidHandle(hErr) ? hErr : 0;
+
+      final created = _createProcessW(
+        nullptr,
+        pCmd,
+        nullptr,
+        nullptr,
+        1, // bInheritHandles = TRUE
+        _createNoWindow,
+        nullptr,
+        pWorkDir,
+        si,
+        pi,
+      );
+
+      if (created == 0) {
+        final err = _getLastError();
+        throw ProcessException(
+          executable,
+          args,
+          'CreateProcessW failed (Win32 error $err)',
+          err,
+        );
+      }
+
+      hProcess = pi.ref.hProcess;
+      if (_isValidHandle(pi.ref.hThread)) {
+        _closeHandle(pi.ref.hThread);
+      }
+      // Close parent's copies of redirected handles immediately so only child holds them.
+      if (_isValidHandle(hIn)) {
+        _closeHandle(hIn);
+        hIn = -1;
+      }
+      if (_isValidHandle(hOut)) {
+        _closeHandle(hOut);
+        hOut = -1;
+      }
+      if (_isValidHandle(hErr)) {
+        _closeHandle(hErr);
+        hErr = -1;
+      }
+    } finally {
+      if (_isValidHandle(hIn)) _closeHandle(hIn);
+      if (_isValidHandle(hOut)) _closeHandle(hOut);
+      if (_isValidHandle(hErr)) _closeHandle(hErr);
+      calloc.free(pCmd);
+      if (pWorkDir != nullptr) calloc.free(pWorkDir);
+      calloc.free(sa);
+      calloc.free(si);
+      calloc.free(pi);
+    }
+
+    try {
+      final deadline = DateTime.now().add(timeout);
+      while (true) {
+        final waitRes = _waitForSingleObject(hProcess, 0);
+        if (waitRes == _waitObject0) {
+          break;
+        }
+        if (DateTime.now().isAfter(deadline)) {
+          _terminateProcess(hProcess, 1);
+          throw TimeoutException('Process timed out: $executable', timeout);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+
+      final exitCode = _readExitCode(hProcess);
+      String readUtf8File(String path) {
+        try {
+          final f = File(path);
+          if (!f.existsSync()) return '';
+          return const Utf8Decoder(allowMalformed: true)
+              .convert(f.readAsBytesSync());
+        } catch (_) {
+          return '';
+        }
+      }
+
+      return _HiddenRunResult(
+        exitCode: exitCode,
+        stdout: readUtf8File(outPath),
+        stderr: readUtf8File(errPath),
+      );
+    } finally {
+      if (_isValidHandle(hProcess)) {
+        _closeHandle(hProcess);
+      }
+      try {
+        final f1 = File(outPath);
+        if (f1.existsSync()) f1.deleteSync();
+      } catch (_) {}
+      try {
+        final f2 = File(errPath);
+        if (f2.existsSync()) f2.deleteSync();
+      } catch (_) {}
+    }
+  }
+
+  /// Launches a console-subsystem GUI app (scrcpy.exe) with CREATE_NO_WINDOW
+  /// ONLY (without SW_HIDE), suppressing the black terminal window completely
+  /// while letting scrcpy's real Android screen window open normally.
+  static _WinChildHandle startNoConsole(
+    String executable,
+    List<String> args, {
+    String? workingDirectory,
+    required String windowTitle,
+  }) {
+    _ensureLoaded();
+    final logPath = _nextTempPath('scrcpy');
+
+    final sa = calloc<_WinSecurityAttributes>();
+    final si = calloc<_WinStartupInfoW>();
+    final pi = calloc<_WinProcessInformation>();
+    final pCmd = _buildCommandLine(executable, args).toNativeUtf16();
+    final pWorkDir =
+        (workingDirectory != null && workingDirectory.isNotEmpty)
+            ? workingDirectory.toNativeUtf16()
+            : nullptr;
+
+    int hIn = -1;
+    int hLog = -1;
+
+    try {
+      sa.ref.nLength = sizeOf<_WinSecurityAttributes>();
+      sa.ref.lpSecurityDescriptor = nullptr;
+      sa.ref.bInheritHandle = 1;
+
+      hIn = _openInheritableFile('NUL', _genericRead, _openExisting, sa);
+      hLog = _openInheritableFile(logPath, _genericWrite, _createAlways, sa);
+
+      si.ref.cb = sizeOf<_WinStartupInfoW>();
+      // Intentionally omit STARTF_USESHOWWINDOW/SW_HIDE so scrcpy's SDL2 GUI window displays normally.
+      si.ref.dwFlags = _startfUseStdHandles;
+      si.ref.hStdInput = _isValidHandle(hIn) ? hIn : 0;
+      si.ref.hStdOutput = _isValidHandle(hLog) ? hLog : 0;
+      si.ref.hStdError = _isValidHandle(hLog) ? hLog : 0;
+
+      final created = _createProcessW(
+        nullptr,
+        pCmd,
+        nullptr,
+        nullptr,
+        1,
+        _createNoWindow,
+        nullptr,
+        pWorkDir,
+        si,
+        pi,
+      );
+
+      if (created == 0) {
+        final err = _getLastError();
+        try {
+          final f = File(logPath);
+          if (f.existsSync()) f.deleteSync();
+        } catch (_) {}
+        throw ProcessException(
+          executable,
+          args,
+          'CreateProcessW failed (Win32 error $err)',
+          err,
+        );
+      }
+
+      if (_isValidHandle(pi.ref.hThread)) {
+        _closeHandle(pi.ref.hThread);
+      }
+      return _WinChildHandle(
+        hProcess: pi.ref.hProcess,
+        pid: pi.ref.dwProcessId,
+        windowTitle: windowTitle,
+        logFilePath: logPath,
+      );
+    } finally {
+      if (_isValidHandle(hIn)) _closeHandle(hIn);
+      if (_isValidHandle(hLog)) _closeHandle(hLog);
+      calloc.free(pCmd);
+      if (pWorkDir != nullptr) calloc.free(pWorkDir);
+      calloc.free(sa);
+      calloc.free(si);
+      calloc.free(pi);
+    }
+  }
+}
 
 /// Windows-only integrated USB Android privacy control panel powered by official scrcpy + adb.
 /// Provides multi-device targeting (`-s <serial>`), per-device session tracking, active RustDesk
@@ -85,23 +698,15 @@ class _AdbDevice {
 class _RunningScrcpySession {
   final String serial;
   final String label;
-  final Process process;
-  final List<String> recentLogs = <String>[];
+  final _WinChildHandle handle;
 
   _RunningScrcpySession({
     required this.serial,
     required this.label,
-    required this.process,
+    required this.handle,
   });
 
-  void addLog(String line) {
-    final trimmed = line.trim();
-    if (trimmed.isEmpty) return;
-    recentLogs.add(trimmed);
-    if (recentLogs.length > 20) {
-      recentLogs.removeAt(0);
-    }
-  }
+  List<String> get recentLogs => handle.readRecentLogs();
 }
 
 class _RemoteConflictInfo {
@@ -256,18 +861,18 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
       }
     }
 
-    try {
-      final res = await Process.run('where', ['scrcpy.exe'], runInShell: true);
-      if (res.exitCode == 0) {
-        final first = res.stdout
-            .toString()
-            .split(RegExp(r'\r?\n'))
-            .map((e) => e.trim())
-            .firstWhere((e) => e.isNotEmpty && File(e).existsSync(),
-                orElse: () => '');
-        if (first.isNotEmpty) return first;
+    // Pure-Dart PATH scan instead of spawning cmd/where.exe (zero flashing console windows).
+    final pathEnv = Platform.environment['PATH'] ?? '';
+    for (final rawDir in pathEnv.split(';')) {
+      final dir = rawDir.trim().replaceAll('"', '');
+      if (dir.isEmpty) continue;
+      final candidate = dir.endsWith('\\')
+          ? '${dir}scrcpy.exe'
+          : '$dir\\scrcpy.exe';
+      if (File(candidate).existsSync()) {
+        return candidate;
       }
-    } catch (_) {}
+    }
 
     return null;
   }
@@ -360,14 +965,13 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
       msg = '已找到 scrcpy，但同目录未发现 adb.exe。';
     } else {
       try {
-        final res = await Process.run(
+        final res = await _WinHiddenProcess.runHidden(
           adb,
           ['devices', '-l'],
           workingDirectory: File(adb).parent.path,
-          stdoutEncoding: const Utf8Codec(allowMalformed: true),
-          stderrEncoding: const Utf8Codec(allowMalformed: true),
-        ).timeout(const Duration(seconds: 6));
-        devices = _parseAdbDevicesLong(res.stdout.toString());
+          timeout: const Duration(seconds: 6),
+        );
+        devices = _parseAdbDevicesLong(res.stdout);
         final onlineCount = devices.where((d) => d.isOnline).length;
         if (devices.isEmpty) {
           msg = 'scrcpy 已就绪，但未检测到 USB/ADB 安卓设备（请确认数据线已插稳并开启 USB 调试）。';
@@ -401,7 +1005,7 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
     String serial,
   ) async {
     try {
-      final res = await Process.run(
+      final res = await _WinHiddenProcess.runHidden(
         adb,
         [
           '-s',
@@ -410,11 +1014,10 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
           '(ps -A 2>/dev/null || ps 2>/dev/null) | grep -E "scrcpy|display_power"; echo "===MP==="; dumpsys media_projection 2>/dev/null | grep -i flutter_hbb',
         ],
         workingDirectory: File(adb).parent.path,
-        stdoutEncoding: const Utf8Codec(allowMalformed: true),
-        stderrEncoding: const Utf8Codec(allowMalformed: true),
-      ).timeout(const Duration(seconds: 3));
+        timeout: const Duration(seconds: 3),
+      );
 
-      final text = res.stdout.toString();
+      final text = res.stdout;
       final sections = text.split('===MP===');
       final psOut = sections.isNotEmpty ? sections[0].toLowerCase() : '';
       final mpOut = sections.length > 1 ? sections[1].toLowerCase() : '';
@@ -747,20 +1350,23 @@ class _ScrcpyUsbControlDialogState extends State<_ScrcpyUsbControlDialog> {
 
   Future<String> _computeSha256(String filePath) async {
     final escaped = filePath.replaceAll("'", "''");
-    final res = await Process.run(
+    final res = await _WinHiddenProcess.runHidden(
       'powershell.exe',
       [
         '-NoProfile',
+        '-WindowStyle',
+        'Hidden',
         '-ExecutionPolicy',
         'Bypass',
         '-Command',
         "(Get-FileHash -Algorithm SHA256 -Path '$escaped').Hash.ToLowerInvariant()",
       ],
+      timeout: const Duration(seconds: 30),
     );
     if (res.exitCode != 0) {
       throw StateError('计算 SHA-256 失败：${res.stderr}');
     }
-    return res.stdout.toString().trim().toLowerCase();
+    return res.stdout.trim().toLowerCase();
   }
 
   Future<void> _extractZipToInstallDir(
@@ -781,14 +1387,22 @@ Copy-Item -Path (Join-Path \$srcDir '*') -Destination \$dest -Recurse -Force
 Remove-Item \$zip -Force -ErrorAction SilentlyContinue
 Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
 ''';
-    final res = await Process.run(
+    final res = await _WinHiddenProcess.runHidden(
       'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      [
+        '-NoProfile',
+        '-WindowStyle',
+        'Hidden',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        script,
+      ],
+      timeout: const Duration(seconds: 60),
     );
     if (res.exitCode != 0) {
-      final err = res.stderr.toString().trim().isNotEmpty
-          ? res.stderr.toString().trim()
-          : res.stdout.toString().trim();
+      final err =
+          res.stderr.trim().isNotEmpty ? res.stderr.trim() : res.stdout.trim();
       throw StateError('解压 scrcpy 失败：$err');
     }
   }
@@ -933,9 +1547,7 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
   void _stopSessionForSerial(String serial) {
     final session = _runningSessions.remove(serial);
     if (session != null) {
-      try {
-        session.process.kill();
-      } catch (_) {}
+      unawaited(session.handle.stopGracefully());
       setState(() {
         _status = '已停止设备 ${session.label} 的 scrcpy 真熄屏操控。';
       });
@@ -945,9 +1557,7 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
   void _stopAllSessions() {
     final count = _runningSessions.length;
     for (final session in _runningSessions.values.toList()) {
-      try {
-        session.process.kill();
-      } catch (_) {}
+      unawaited(session.handle.stopGracefully());
     }
     _runningSessions.clear();
     setState(() {
@@ -1046,31 +1656,21 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
     });
 
     try {
-      final proc = await Process.start(
+      final child = _WinHiddenProcess.startNoConsole(
         scrcpy,
         args,
         workingDirectory: File(scrcpy).parent.path,
-        mode: ProcessStartMode.normal,
-        runInShell: false,
+        windowTitle: device.asciiWindowTitle,
       );
       final session = _RunningScrcpySession(
         serial: device.serial,
         label: device.displayName,
-        process: proc,
+        handle: child,
       );
       _runningSessions[device.serial] = session;
 
-      proc.stdout
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(session.addLog);
-      proc.stderr
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(session.addLog);
-
       final earlyExit = Completer<int?>();
-      proc.exitCode.then((code) {
+      child.exitCode.then((code) {
         if (identical(_runningSessions[device.serial], session)) {
           _runningSessions.remove(device.serial);
         }
@@ -1090,8 +1690,9 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
 
       if (!mounted) return;
       if (exitCode != null) {
-        final logs = session.recentLogs.isNotEmpty
-            ? session.recentLogs.reversed.take(5).toList().reversed.join('\n')
+        final logLines = session.recentLogs;
+        final logs = logLines.isNotEmpty
+            ? logLines.reversed.take(5).toList().reversed.join('\n')
             : '（无日志输出，请检查 USB 调试授权或勾选「静音 (--no-audio)」重试）';
         setState(() {
           _busy = false;
@@ -1103,11 +1704,11 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
 
       final modeNote = !effectiveTurnScreenOff
           ? '（安全兼容模式，未抢占 RustDesk 真熄屏）'
-          : '（物理真熄屏已启用）';
+          : '（物理真熄屏已启用 · 无多余黑框）';
       setState(() {
         _busy = false;
         _status =
-            '✅ 已为 ${device.displayName} 启动 scrcpy $modeNote！关闭窗口或再次点击下方按钮即可停止。';
+            '✅ 已为 ${device.displayName} 启动 scrcpy $modeNote！直接关闭手机画面窗口或再次点击下方按钮即可断开并自动锁屏。';
       });
     } catch (e) {
       _runningSessions.remove(device.serial);
@@ -1377,14 +1978,13 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
     });
 
     try {
-      final res = await Process.run(
+      final res = await _WinHiddenProcess.runHidden(
         adb,
         ['-s', device.serial, 'shell', shellScript],
         workingDirectory: File(adb).parent.path,
-        stdoutEncoding: const Utf8Codec(allowMalformed: true),
-        stderrEncoding: const Utf8Codec(allowMalformed: true),
-      ).timeout(const Duration(seconds: 20));
-      final errOut = res.stderr.toString().trim();
+        timeout: const Duration(seconds: 20),
+      );
+      final errOut = res.stderr.trim();
       if (mounted) {
         setState(() {
           _busy = false;
@@ -1433,14 +2033,13 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
       _status = '正在对 ${device.displayName} 执行：$label ...';
     });
     try {
-      final res = await Process.run(
+      final res = await _WinHiddenProcess.runHidden(
         adb,
         ['-s', device.serial, ...adbArgs],
         workingDirectory: File(adb).parent.path,
-        stdoutEncoding: const Utf8Codec(allowMalformed: true),
-        stderrEncoding: const Utf8Codec(allowMalformed: true),
-      ).timeout(const Duration(seconds: 15));
-      final out = '${res.stdout ?? ''}\n${res.stderr ?? ''}'.trim();
+        timeout: const Duration(seconds: 15),
+      );
+      final out = '${res.stdout}\n${res.stderr}'.trim();
       if (mounted) {
         setState(() {
           _busy = false;
@@ -1687,11 +2286,10 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
                     onPressed: (_busy || selected == null || !selected.isOnline)
                         ? null
                         : () => _runAdbHelper(
-                              'USB 激活手机 Shizuku 服务',
+                              'USB 激活手机 Shizuku 服务（兼容新版 libshizuku.so）',
                               [
                                 'shell',
-                                'sh',
-                                '/storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh',
+                                r'p=$(pm path moe.shizuku.privileged.api 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d "\r"); d=${p%/*}; if [ -n "$d" ] && [ -x "$d/lib/arm64/libshizuku.so" ]; then "$d/lib/arm64/libshizuku.so"; elif [ -n "$d" ] && [ -x "$d/lib/arm/libshizuku.so" ]; then "$d/lib/arm/libshizuku.so"; elif [ -f /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh ]; then sh /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh; else echo "未找到 Shizuku，请先在手机安装并打开一次 Shizuku"; exit 1; fi',
                               ],
                             ),
                     icon: const Icon(Icons.bolt, size: 16),

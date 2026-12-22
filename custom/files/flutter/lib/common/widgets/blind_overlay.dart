@@ -65,11 +65,11 @@ class BlindOverlayPreset {
       id: id,
       name: name,
       imagePath: raw['imagePath']?.toString() ?? '',
-      relLeft: parseDouble(raw['relLeft'], 0.0).clamp(-0.5, 0.95),
-      relTop: parseDouble(raw['relTop'], 0.0).clamp(-0.5, 0.95),
-      relWidth: parseDouble(raw['relWidth'], 1.0).clamp(0.08, 1.8),
-      relHeight: parseDouble(raw['relHeight'], 1.0).clamp(0.08, 1.8),
-      opacity: parseDouble(raw['opacity'], 0.50).clamp(0.12, 0.90),
+      relLeft: parseDouble(raw['relLeft'], 0.0).clamp(-0.5, 0.95).toDouble(),
+      relTop: parseDouble(raw['relTop'], 0.0).clamp(-0.5, 0.95).toDouble(),
+      relWidth: parseDouble(raw['relWidth'], 1.0).clamp(0.08, 1.8).toDouble(),
+      relHeight: parseDouble(raw['relHeight'], 1.0).clamp(0.08, 1.8).toDouble(),
+      opacity: parseDouble(raw['opacity'], 0.50).clamp(0.12, 0.90).toDouble(),
       showGrid: raw['showGrid'] != false,
     );
   }
@@ -212,7 +212,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 ''';
       final res = await Process.run(
         'powershell.exe',
-        ['-NoProfile', '-STA', '-Command', psScript],
+        ['-NoProfile', '-WindowStyle', 'Hidden', '-STA', '-Command', psScript],
         stdoutEncoding: utf8,
       );
       final out = res.stdout.toString().trim();
@@ -478,10 +478,12 @@ class BlindOverlayLayer extends StatelessWidget {
     Rect displayRect,
   ) {
     if (displayRect.width <= 1 || displayRect.height <= 1) return;
-    final nextLeft =
-        (state.relLeft.value + delta.dx / displayRect.width).clamp(-0.45, 0.92);
-    final nextTop =
-        (state.relTop.value + delta.dy / displayRect.height).clamp(-0.45, 0.92);
+    final nextLeft = (state.relLeft.value + delta.dx / displayRect.width)
+        .clamp(-0.45, 0.92)
+        .toDouble();
+    final nextTop = (state.relTop.value + delta.dy / displayRect.height)
+        .clamp(-0.45, 0.92)
+        .toDouble();
     state.relLeft.value = nextLeft;
     state.relTop.value = nextTop;
   }
@@ -504,27 +506,27 @@ class BlindOverlayLayer extends StatelessWidget {
 
     switch (corner) {
       case _ResizeCorner.topLeft:
-        left = (left + dRelX).clamp(-0.45, right - minSize);
-        top = (top + dRelY).clamp(-0.45, bottom - minSize);
+        left = (left + dRelX).clamp(-0.45, right - minSize).toDouble();
+        top = (top + dRelY).clamp(-0.45, bottom - minSize).toDouble();
         break;
       case _ResizeCorner.topRight:
-        right = (right + dRelX).clamp(left + minSize, 1.45);
-        top = (top + dRelY).clamp(-0.45, bottom - minSize);
+        right = (right + dRelX).clamp(left + minSize, 1.45).toDouble();
+        top = (top + dRelY).clamp(-0.45, bottom - minSize).toDouble();
         break;
       case _ResizeCorner.bottomLeft:
-        left = (left + dRelX).clamp(-0.45, right - minSize);
-        bottom = (bottom + dRelY).clamp(top + minSize, 1.45);
+        left = (left + dRelX).clamp(-0.45, right - minSize).toDouble();
+        bottom = (bottom + dRelY).clamp(top + minSize, 1.45).toDouble();
         break;
       case _ResizeCorner.bottomRight:
-        right = (right + dRelX).clamp(left + minSize, 1.45);
-        bottom = (bottom + dRelY).clamp(top + minSize, 1.45);
+        right = (right + dRelX).clamp(left + minSize, 1.45).toDouble();
+        bottom = (bottom + dRelY).clamp(top + minSize, 1.45).toDouble();
         break;
     }
 
     state.relLeft.value = left;
     state.relTop.value = top;
-    state.relWidth.value = (right - left).clamp(minSize, 1.8);
-    state.relHeight.value = (bottom - top).clamp(minSize, 1.8);
+    state.relWidth.value = (right - left).clamp(minSize, 1.8).toDouble();
+    state.relHeight.value = (bottom - top).clamp(minSize, 1.8).toDouble();
   }
 
   @override
@@ -541,7 +543,7 @@ class BlindOverlayLayer extends StatelessWidget {
       final imgPath = state.imagePath.value;
       final hasImageFile = imgPath.isNotEmpty && File(imgPath).existsSync();
       final showImage = state.showReferenceImage.value && hasImageFile;
-      final boxOpacity = state.opacity.value.clamp(0.12, 0.90);
+      final boxOpacity = state.opacity.value.clamp(0.12, 0.90).toDouble();
       final showGrid = state.showGrid.value;
       // Read ALL Rx geometry observables synchronously inside Obx before entering
       // LayoutBuilder's deferred layout callback so drag/resize/snap rebuilds reliably.
@@ -722,9 +724,11 @@ class BlindOverlayLayer extends StatelessWidget {
         final double maxPillWidth =
             isMobileView ? math.min(316.0, viewport.width - 16.0) : 336.0;
         final double clampedPillLeft = pillLeft
-            .clamp(8.0, math.max(8.0, viewport.width - maxPillWidth - 8.0));
+            .clamp(8.0, math.max(8.0, viewport.width - maxPillWidth - 8.0))
+            .toDouble();
         final double clampedPillTop = pillTop
-            .clamp(8.0, math.max(8.0, viewport.height - 64.0));
+            .clamp(8.0, math.max(8.0, viewport.height - 64.0))
+            .toDouble();
 
         return Stack(
           children: [
@@ -939,10 +943,12 @@ class _BlindOverlayControlBar extends StatelessWidget {
   }) : super(key: key);
 
   void _dragPill(Offset delta) {
-    final nextX = (state.pillLeft.value + delta.dx)
-        .clamp(8.0, math.max(8.0, viewport.width - maxWidth - 8.0));
-    final nextY = (state.pillTop.value + delta.dy)
-        .clamp(8.0, math.max(8.0, viewport.height - 52.0));
+    final double nextX = (state.pillLeft.value + delta.dx)
+        .clamp(8.0, math.max(8.0, viewport.width - maxWidth - 8.0))
+        .toDouble();
+    final double nextY = (state.pillTop.value + delta.dy)
+        .clamp(8.0, math.max(8.0, viewport.height - 52.0))
+        .toDouble();
     state.pillLeft.value = nextX;
     state.pillTop.value = nextY;
   }
@@ -1282,7 +1288,9 @@ class _BlindOverlayControlBar extends StatelessWidget {
                                   thumbColor: Colors.white,
                                 ),
                                 child: Slider(
-                                  value: state.opacity.value.clamp(0.12, 0.90),
+                                  value: state.opacity.value
+                                      .clamp(0.12, 0.90)
+                                      .toDouble(),
                                   min: 0.12,
                                   max: 0.90,
                                   onChanged: (v) => state.opacity.value = v,
