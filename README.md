@@ -1,398 +1,306 @@
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk Unattended - Privacy-First Remote Desktop" width="320"><br>
   <strong>RustDesk Unattended · 无人值守隐私远控定制版</strong><br>
-  <sub>Privacy-First Unattended Self-Hosted RustDesk (Auto Privacy Screen · Auto-Lock · Shizuku &amp; scrcpy · One-Click &amp; AI Deploy)</sub><br><br>
+  <sub>Privacy-First Unattended Self-Hosted RustDesk（自动防偷窥黑屏 · 断开自动锁屏 · 手机黑屏三层盲输入 · 一键 / AI 部署）</sub><br><br>
   <a href="../../releases/latest"><strong>📦 直接下载最新版 (Releases)</strong></a> •
-  <a href="#-快速开始3-种上手方案"><strong>⚡ 一键部署 / AI 部署</strong></a> •
-  <a href="#1-原理解析与本-fork-源码改动清单">🔧 定制补丁 (B1–P8)</a> •
-  <a href="#2-整套系统从-0-到-1-完整部署教程">📖 全流程教程</a> •
-  <a href="docs/README-ZH.md">原版中文 README</a>
+  <a href="#一3-分钟快速上手小白直接看这里"><strong>⚡ 3 分钟上手</strong></a> •
+  <a href="#二核心功能怎么用手把手教程"><strong>📱 黑屏盲输与防偷窥教程</strong></a> •
+  <a href="#三进阶教程把家里-nas--路由器--校园网安全打通">📖 进阶安全组网</a> •
+  <a href="#五底层改动清单与-fork-云编译开发者查阅">🔧 补丁清单 (B1–P8)</a>
 </p>
 
-> 本仓库 Fork 自开源项目 [rustdesk/rustdesk](https://github.com/rustdesk/rustdesk)（遵循 AGPL-3.0 协议），面向 **外出移动办公、异地远程公司/家中电脑、高校校园网长期异地使用、寄宿制高中/竞赛生校内远程接收家中手机验证码，以及家庭私有云（NAS）运维** 等多种长期无人值守场景，提供**轻量化源码定制（含自动隐私黑屏锁物理键鼠 & 断开自动锁屏）、一键服务端部署脚本、AI Agent 辅助部署方案、GitHub Actions 自动云编译、Split Tunnel 安全回连，以及 NAS 单卷零额外存储多用户共享**的完整落地方案。
->
-> **快捷入口**：[Releases 成品下载](../../releases) · [Actions 唯一构建流水线](../../actions/workflows/custom-build.yml) · [一键服务端部署脚本 `custom/deploy-server.sh`](custom/deploy-server.sh) · [幂等补丁脚本 `custom/apply_patches.py`](custom/apply_patches.py) · [上游官方原版文档](https://rustdesk.com/docs/zh-cn/)
+---
+
+## 这是什么？比原版好用在哪？
+
+这是一个基于开源远控软件 [RustDesk](https://github.com/rustdesk/rustdesk) 改造的**「无人值守 & 防偷窥」定制版**。如果你经常要把电脑或安卓手机留在**家里 / 宿舍 / 授权公司工位**，人不在旁边时远程连接操作（如**外出办公、大学异地连家里电脑与 NAS、寄宿制高中生/竞赛生校内远程收家里手机验证码**），它帮你一次性解决 5 个最头疼的问题：
+
+1. **装上就能用，不再烦人拦截**：自建服务器后彻底告别「所在国家不支持手机远控」；去掉 Android 每次开共享的 **12 秒防诈骗倒计时**；Windows 点击「安装」时**自动弹出 UAC 管理员授权**，不再报权限错误（`0xD0000022`）。
+2. **真·防偷窥，不怕旁边有人看**：
+   - 连上 Windows 电脑解锁桌面后，**自动把现场显示器变全黑，同时锁死现场鼠标键盘**（你远端看得清清楚楚，旁边路过的人什么都看不到、也动不了）；
+   - 操控完点断开，或者遇到 Wi-Fi 突然掉线、直接合上笔记本，**电脑和安卓手机都会自动锁屏**。
+3. **手机锁屏 / 微信 / 支付宝黑屏也能照常输密码（三层盲输入兜底，ADB 掉了也能用！）**：
+   - **第 1 层（最顺手）**：手机开 Shizuku 后，无线远控遇到黑屏**直接敲电脑键盘（含小键盘数字）**就能输进去；
+   - **第 2 层（USB 有线保底）**：Windows 首页点 **「USB 手机熄屏」→「黑屏盲输密码 / 锁屏解锁」**，输入掩码密码一键解锁或直接向支付框发按键；
+   - **第 3 层（零 ADB / 零 Shizuku 终极兜底）**：ADB 掉线也不怕！远控工具栏一键开启 **「黑屏盲操定位框」**，上传一张锁屏或支付键盘截图 → 拖拽对齐 → 点 **「锁定透传盲操」**，鼠标隔着半透明参考图直接点穿到黑屏按键上！
+4. **Windows 原生集成「USB 手机熄屏」控制台**：手机插着电脑 USB 线，点一下即可通过 `scrcpy` **物理关闭手机屏幕和触控**（内置中国大陆高速镜像源一键下载），还能远程一键补授权录屏、一键救活 Shizuku。
+5. **零编译门槛，3 种部署任选**：普通人直接下现成安装包；想自建服务器有 1 行一键脚本；用 AI 助手还有现成 Prompt 直接复制。
 
 > [!CAUTION]
-> **合规与免责声明（Misuse Disclaimer）**：本定制版仅用于个人合法设备及**经企业 IT 明确授权的办公设备**的自建远控与学习研究，严格保留 RustDesk 原版全部防暴力破解、未认证连接上限与防远程篡改配置等核心安全机制。远程公司电脑前请务必遵守所在单位的信息安全制度；严禁将本软件用于任何未经授权的远程访问或违法用途。
+> **合规与安全提示**：本软件仅限用于**个人合法设备**及**经单位 IT 明确授权的办公设备**，完整保留原版所有防暴力破解、连接限制与安全校验机制。严禁用于任何未经授权的远程访问。
 
 ---
 
-## 🚀 快速开始（3 种上手方案）
+## 一、3 分钟快速上手（小白直接看这里）
 
-按你的使用需求直接对号入座——**普通使用者不需要 Fork，也不需要自己编译**：
+**普通使用者不需要 Fork 代码，也不需要自己编译！** 按下面 2 步就能用起来：
 
-| 适用人群 | 推荐方式 | 预计耗时 |
-|---|---|---|
-| **普通使用者**（直接用成品安装包） | **方案 1**：去 [Releases](../../releases/latest) 直接下载 `.exe` / `.apk` 安装 | **2 分钟** |
-| **有 Linux VPS / 威联通 / 群晖 NAS**（快速搭自建中继） | **方案 2**：运行本仓库自带一键脚本 `custom/deploy-server.sh`（支持国内镜像源自动回退） | **3 分钟** |
-| **使用 AI 编程助手**（Antigravity / Cursor / Claude Code / Codex） | **方案 3**：复制下方 **AI 部署 Prompt**，让 AI 全自动完成服务端部署、安全加固或二次定制云编译 | **5 分钟** |
-| **开源复刻 / 只信任自编二进制** | 跳转至 [Step 1（进阶/可选）：Fork 后触发 GitHub Actions 云编译](#step-1进阶--可选fork-仓库并启用-github-actions-云编译与每周自动同步) | 25–40 分钟 |
+### 第 1 步：下载并安装定制版客户端（2 分钟）
+打开本仓库的 **[Releases 最新版页面](../../releases/latest)**，下载对应安装包（版本号格式如 `v1.5.5-r4`，底部附中英双语更新说明与 SHA-256 校验码）：
 
----
+- **Windows 电脑**：下载 `rustdesk-*-x86_64.exe`
+  - **被控电脑（留在家/工位）**：双击打开后点左侧 **安装（Install）**（会自动弹出 UAC 提权，点「是」即可装成系统服务，这样电脑锁屏或刚开机时也能远程连入）；
+  - **随身控制电脑**：直接双击便携运行，或者安装都可以。
+- **Android 手机**：下载 `rustdesk-*-arm64-v8a.apk` 安装
+  - 现代 64 位安卓手机通用（Android 7.0+）。
 
-### 方案 1：普通使用者 · 直接下载安装包（零编译）
+### 第 2 步：填上你自己的服务器地址和 Key（1 分钟）
+> **为什么要自建中继服务器？**  
+> 原版默认连 RustDesk 官方公共服务器，不仅对部分地区直接限制手机远控，跨网速度也慢。只要你有一台 **Linux 云服务器（VPS）** 或 **威联通 / 群晖 NAS**，3 分钟搭好自己的免费中继，速度拉满且零地区限制。
 
-1. 打开 **[Releases 最新版页面](../../releases/latest)**（版本号遵循 `v<上游版本>-r<修订号>`，如 `v1.5.5-r1`，内附中英双语说明与 SHA-256 校验码）：
-   - **Windows 64 位**：下载 `rustdesk-*-x86_64.exe`（被控主力机请点击 **Install** 安装为 **Windows Service**，并确认 `Settings → Security → Permissions → Enable privacy mode` 为开启状态）；
-   - **Android 64 位**：下载 `rustdesk-*-arm64-v8a.apk`（支持 Android 7.0+ / `arm64-v8a`，如手机已装 Shizuku 可在 `Share screen → Permissions` 底部一键授权真物理熄屏）。
-2. 在**控制端与被控端两侧**打开 `Settings → Network → ID/Relay Server`，填入你的自建服务器 IP/域名 与 `Key`（公钥），回到首页底部亮起绿点 **Ready** 即可使用。
+- **如果你还没搭中继服务器**，先看下面任一方式（选最省事的就行）：
+  - **方式 A · 本仓库一键 Docker 脚本（NAS / Linux 推荐，内置国内镜像加速）**：
+    ```sh
+    curl -fsSL https://raw.githubusercontent.com/HXHXXYXH/rustdesk-unattended/master/custom/deploy-server.sh -o deploy-server.sh
+    sh deploy-server.sh
+    ```
+    跑完后终端会直接打印一串以 `=` 结尾的 **公钥 `Key`**，复制下来。
+  - **方式 B · 纯 Linux VPS 官方无 Docker 一键脚本**（参考 [官方自建文档](https://rustdesk.com/docs/zh-cn/self-host/rustdesk-server-oss/install/)）：
+    ```sh
+    wget https://raw.githubusercontent.com/techahold/rustdeskinstall/master/install.sh
+    chmod +x install.sh && ./install.sh
+    ```
+  - **方式 C · 🤖 懒人福利：直接复制 Prompt 让 AI 编程助手帮你全自动部署**：
+    <details>
+    <summary>👉 点此展开可复制的 AI Agent 部署 / 二次定制 Prompt（适用于 Antigravity / Cursor / Claude Code / Codex）</summary>
 
----
+    **场景 1：让 AI 帮你从零搭好整套自建远控 + WireGuard 加密回连**
+    ```text
+    请先阅读仓库 https://github.com/HXHXXYXH/rustdesk-unattended 的 README.md 与 custom/deploy-server.sh。
+    我的环境与需求如下：
+    - 服务端设备：【填写：如 QNAP NAS / 群晖 / Ubuntu VPS，架构 x86_64 或 arm64】
+    - 是否有公网 IP：【填写：有家宽公网 IP / 无公网 IP / 有云服务器公网 IP】
+    - 使用场景：【填写：外出出差 / 远程公司电脑 / 校园网异地 / 寄宿校内收手机验证码】
+    - 被控设备：【填写：Windows 电脑 + Android 手机】
 
-### 方案 2：一键部署自建中继服务器（参考原版 Server 方案，支持 NAS & Linux VPS）
+    请帮我完成：
+    1. 运行 custom/deploy-server.sh 部署强制 -k _ 加密的 hbbs + hbbr 服务端，校验端口连通并把私钥 id_ed25519 权限收紧为 600；
+    2. 设计最小暴露面回连方案（优先 WireGuard Split Tunnel 仅开放 1 个高位 UDP 端口，不影响校园网/公司内网）；
+    3. 给我写一份通俗易懂的本地实机操作手册（含客户端填写参数、零短信强认证与防偷窥验收清单）。
+    注意：严禁把我的任何真实域名、IP、密码、私钥或 Token 写入公开 Git 仓库。
+    ```
 
-#### 2A. 本仓库自带一键 Docker 部署脚本（推荐 · 支持威联通 / 群晖 / Ubuntu / Debian）
-内置自动检测 QNAP `docker` 路径、自动尝试官方源与国内 Docker Mirror 加速回退、强制 `-k _` Ed25519 密钥校验、自动 `chmod 600` 收紧私钥权限，并在结束时直接打印公钥 `Key`：
+    **场景 2：让 AI 帮你在自己 Fork 的仓库里新增功能并触发云编译**
+    ```text
+    请先阅读本仓库的 custom/apply_patches.py、custom/resolve_upstream.py 和 .github/workflows/custom-build.yml。
+    我想在自己 Fork 的仓库里做以下定制：【填写你想新增/调整的功能】。
+    请帮我：
+    1. 以幂等补丁方式更新 custom/apply_patches.py（不直接改子模块 libs/hbb_common，保持每周日自动同步兼容）；
+    2. 本地跑两遍 python -W error custom/apply_patches.py 校验幂等性，并做敏感词脱敏审计；
+    3. 通过单仓库最小权限 Fine-grained Token 推送并触发 custom-build.yml 云编译，生成双端 Releases 安装包。
+    ```
+    </details>
 
-```sh
-# 方式一：已克隆本仓库后直接运行
-sh custom/deploy-server.sh
-
-# 方式二：Linux VPS / NAS 终端单行远程一键部署（可先下载审阅再执行）
-curl -fsSL https://raw.githubusercontent.com/HXHXXYXH/rustdesk-unattended/master/custom/deploy-server.sh -o deploy-server.sh
-# 可选：自定义数据目录（威联通第 2 卷默认自动识别为 /share/CACHEDEV2_DATA/rustdesk，普通 Linux 默认 /opt/rustdesk-server）
-RUSTDESK_DIR=/opt/rustdesk-server sh deploy-server.sh
-```
-
-#### 2B. 参考原版官方非 Docker 一键安装（纯 Linux VPS，无 Docker 环境）
-如需在标准 Debian / Ubuntu / CentOS 云服务器上以原生 `systemd` 服务部署开源 `rustdesk-server`（非容器），可参考 [RustDesk 官方自建文档](https://rustdesk.com/docs/zh-cn/self-host/rustdesk-server-oss/install/) 执行官方社区一键脚本：
-
-```sh
-wget https://raw.githubusercontent.com/techahold/rustdeskinstall/master/install.sh
-chmod +x install.sh
-./install.sh
-```
-
----
-
-### 方案 3：🤖 AI Agent 辅助一键部署（Antigravity / Cursor / Claude Code / Codex）
-
-如果你正在使用带终端与文件能力的 AI Agent，只需先克隆或把本仓库链接喂给 AI，**直接复制以下对应 Prompt 即可让 AI 全程代劳**：
-
-#### 场景 3A：让 AI 帮你从零部署整套自建远控（NAS / VPS + WireGuard + 客户端加固）
-```text
-请先阅读仓库 https://github.com/HXHXXYXH/rustdesk-unattended 的 README.md 与 custom/deploy-server.sh。
-我的环境与需求如下：
-- 服务端设备：【填写：如 QNAP NAS / 群晖 / Ubuntu VPS，架构 x86_64 或 arm64】
-- 是否有公网 IP：【填写：有家宽公网 IP / 无公网 IP / 有云服务器公网 IP】
-- 使用场景：【填写：外出出差 / 远程公司电脑 / 校园网异地 / 家庭 NAS】
-- 被控设备：【填写：Windows 台式机 + Android 手机】
-
-请帮我完成：
-1. 生成或执行 custom/deploy-server.sh 部署强制 -k _ 加密的 hbbs + hbbr 服务端，校验 21115-21119 端口连通并收紧 id_ed25519 为 600 权限；
-2. 设计最小暴露面回连方案（优先 WireGuard Split Tunnel 仅开放 1 个高位 UDP 端口，不耽误校内网/公司内网）；
-3. 给出我个人实机专属的本地操作手册（客户端填写参数、零短信强认证、P1-P5 防偷窥黑屏与自动锁屏验收清单）。
-注意：严禁把我的任何真实域名、IP、密码、私钥或 Token 写入公开 Git 仓库。
-```
-
-#### 场景 3B：让 AI 帮你二次定制 RustDesk 源码并触发云端编译出包
-```text
-请先阅读本仓库的 custom/apply_patches.py、custom/resolve_upstream.py 和 .github/workflows/custom-build.yml。
-我想在我自己 Fork 的仓库里做以下定制修改：【填写你想新增/调整的功能，例如是否开启 E4 或调整默认设置】。
-请帮我：
-1. 以幂等补丁形式更新 custom/apply_patches.py（不直接修改子模块 libs/hbb_common，确保每周日 Auto Sync 兼容）；
-2. 本地执行两遍 custom/apply_patches.py 验证幂等性，并做敏感词脱敏审计；
-3. 指导我或协助我通过单仓库最小权限 Fine-grained Token 推送并触发 custom-build.yml 云端构建，产出 v<上游版本>-r<N> 的双端 Releases 安装包。
-```
-
-> [!TIP]
-> **AI 辅助部署 3 条安全红线**：① 临时给 AI 的 SSH 账号或 GitHub Fine-grained Token 仅开最小范围，任务结束立即关 SSH / 撤销 Token；② 严禁把真实 DDNS 域名、服务器私钥 `id_ed25519` 或密码提交进公开 Fork；③ 尽量把远控端口藏在 WireGuard 隧道内，若需开放公网中继则必须同时启用 20 位固定强密码 + ID 白名单 + 离线 2FA。
+- **填入客户端（控制端和被控端两边都要填！）**：
+  1. 打开 `Settings（设置） → Network（网络） → ID/Relay Server`；
+  2. **ID Server** 填你的服务器 IP 或域名；**Key** 填刚才复制的公钥；其余留空；
+  3. 回到首页，底部亮起绿点 **Ready（就绪）** 就配置成功了！
 
 ---
 
-## 0. 适用场景矩阵、核心痛点与系统全景架构
+## 二、核心功能怎么用？（手把手教程）
 
-### 五大典型适用场景
+### 2.1 防偷窥黑屏 & 断开自动锁屏（开箱即用）
 
-| 使用场景 | 典型环境 | 本方案解决的核心诉求 |
-|---|---|---|
-| **💼 外出出差 / 移动办公** | 酒店 Wi-Fi、高铁/机场、咖啡厅公共网络、4G/5G 热点 | 公共网络下零裸露端口、WireGuard 端到端隐身加密回连；合盖/断网瞬间自动锁屏，防止公网或现场信息泄露。 |
-| **🖥️ 居家 / 异地远程公司电脑（Hybrid Work）** | 周末加班、异地协同、开放式办公室工位 | 被控工位电脑处于开放环境时，**远控自动全黑防偷窥 + 屏蔽工位物理键鼠（`P1`）**，路过同事看不到屏幕也动不了键鼠；操控结束零闪屏自动锁屏（`P2`）+ 可选隐藏连接弹窗（`E2`）。 |
-| **🎓 高校师生 / 校园网长期异地** | 大学宿舍、图书馆、实验室、教学楼 | WireGuard **Split Tunnel 分流**（连回家中 PC/NAS 的同时，教务系统、知网、校园内网照常直连不绕路）；教学楼封 UDP 时有 3 级降级预案；跨学期无人值守不失联。 |
-| **🏫 寄宿制高中生 / 竞赛生校内远程收手机验证码** | 信息学竞赛机房、允许使用电脑但不便携带手机进校的寄宿校园场景 | 手机留在家中常连 PC 供电并配好 `PROJECT_MEDIA` 永久录屏授权：在校内合规使用电脑登录学习平台/账号需**接收短信验证码（SMS OTP）或查收重要通知**时，直接远控家中安卓手机秒收验证码；全程防偷窥黑屏/极暗（`P4`/`P5`），用完断开瞬间自动锁屏熄屏（`P3`），防止家中旁人看到验证码与隐私消息。 |
-| **📱 多端运维 & 家庭 NAS 私有云** | 远程控制备用安卓机、异地直连 NAS SMB、家人/客厅电视共享 | 解除官方「国家不支持手机远控」与 12s 防诈弹窗；Android 断开自动锁屏熄屏（`P3`）+ `scrcpy` 物理熄屏操控；NAS 单卷 0 额外空间实现只读共享与隐私目录强隔离。 |
+- **被控端是 Windows 电脑**：
+  1. 确认已点「安装」装成系统服务，并在被控电脑的 `Settings → Security → Permissions` 中确认 **Enable privacy mode（启用隐私模式）** 是勾选状态；
+  2. 以后远控连入并解锁桌面后，**1 秒内现场屏幕会自动变全黑、现场鼠标键盘全部失效**（如果你想临时给旁边的人看屏幕，在远控顶部工具栏手动关一下 Privacy Mode 即可）；
+  3. 用完断开（或者遇到突然断网、直接合上笔记本），电脑会**先锁屏再撤掉黑屏**，不会闪一下桌面暴露内容；
+  4. 如果不想让被控电脑右下角挂着连接提示窗，可在 `Settings → Security` 勾选已解锁的 **Hide connection management window（隐藏连接管理窗口）**。
+- **被控端是 Android 手机**：
+  1. 在手机 RustDesk 的 **共享屏幕（Share screen）** 页开启「无障碍控制（Input）」与「录屏（Screen Capture）」；
+  2. **无 Shizuku 时**：连上后自动把手机屏幕背光压到 `0.4%` 极暗防偷窥（你远端画面依然 100% 明亮），断开自动锁屏熄屏；
+  3. **有 Shizuku 时（推荐）**：打开手机 Shizuku 后，在 RustDesk 共享页权限列表最底部找到 **「Shizuku 物理真熄屏」** 点一下「授权」并打开开关——之后每次连上自动彻底关闭物理屏幕供电，断开自动锁屏。
 
-### 共性现实难题（为什么需要这套组合方案）
+---
 
-1. **官方公共服务器地区限制**：使用默认客户端输入 9 位 ID 连安卓手机（哪怕在同一局域网 Wi-Fi 下），客户端仍会先向默认官方服务器 `rs-ny.rustdesk.com` 发起查询，进而触发「你的国家不支持手机远控」，跨网直连也极易超时丢包。
-2. **被控端物理环境防偷窥与防误触**：无论被控电脑放在**开放式公司工位**还是**家里客厅/书房**，远控期间一旦亮屏或未锁本地键鼠，旁人经过就能直接看到业务资料甚至误操作；操控完若忘记锁屏或中途断网，风险更大。
-3. **复杂外部网络与防火墙限制**：酒店、咖啡厅、公司访客网、高校教学楼经常存在 Portal 认证、内网资源（知网/公司内网）需直连、以及 Firewall 封锁或限速 UDP 等问题；直接开全局 VPN 会导致本地内网与常规访问全部卡顿或失效。
-4. **无额外收验证码设备 + 公共 Wi-Fi 安全风险**：出差在外或在校园往往没有备用手机收短信 OTP，又不敢把家里/公司的 RDP、NAS 后台或远控端口直接裸露在公网。
-5. **长期无人值守 & 多人共用 NAS**：长时间出差或整个学期不回家，电脑或备用手机一旦休眠/断电/杀后台就彻底失联；同时 NAS 既有个人/工作核心机密，又需要零额外磁盘占用共享给家人、同事或客厅电视。
+### 2.2 遇到手机「锁屏 / 微信 / 支付宝黑屏」，怎么盲输入？
 
-### 整套系统拓扑架构图
+> **为什么输密码或付款时画面会变纯黑？**  
+> 这是 Android 系统底层的防截屏安全机制（`FLAG_SECURE`）：所有锁屏密码页、微信/支付宝/银行密码键盘都会被系统强制涂成黑屏，未 Root 手机的普通录屏都看不到画面。  
+> **本定制版为你内置了 3 套盲输入方案，按场景自动互补：**
+
+| 优先顺序 | 方案名称 | 需要什么条件？ | 怎么操作？ |
+|---|---|---|---|
+| **① 最顺手** | **直接敲电脑键盘盲输**（`P7`） | 手机已授权 **Shizuku**（纯无线，不用插线） | 看到黑屏时，**直接按电脑键盘数字键（主键盘或右侧小键盘都行）**，就像给手机插了实体键盘一样直接输进去！*（注：小米/HyperOS 需在开发者选项开「USB 调试（安全设置）」；OPPO/一加需关「禁止权限监控」）* |
+| **② 有线保底** | **ADB 盲输密码 / 锁屏解锁**（`P5`） | 手机 USB 插着家里 Windows 电脑 | 在电脑 RustDesk 首页左侧点 **「USB 手机熄屏」** → 点 **「🔐 黑屏盲输密码 / 锁屏解锁」**：<br>• 付款黑屏选 **「支付/黑屏密码框直接盲输」**（不唤醒不上滑、默认不补回车）；<br>• 锁屏黑屏选 **「锁屏一键唤醒解锁」**（自动亮屏→上滑→逐位输码→回车）。<br>密码全程掩码显示、发完立刻清内存，绝不存盘。 |
+| **③ 终极兜底** | **上传参考截图 + 定位框盲点**（`P8`） | **什么都不需要！** ADB 掉线、没开 Shizuku、甚至银行自定义防键盘安全键盘都能用！ | 见下方 **3 步图文流程**，只要 RustDesk 还能点击屏幕就 100% 好使！ |
+
+#### 手把手教你用「上传截图 + 透传定位框」（3 步搞定）
+1. **点开定位框**：
+   - **电脑控制端**：在远控顶部工具栏点 **`[ ]` 定位框图标**（悬停提示 `黑屏盲操定位框 (上传参考截图)`）；
+   - **手机控制端**：点底部栏最右侧 **`⋮` 更多菜单** → 点第一项 **`黑屏盲操定位框 (上传截图)`**。
+2. **上传截图并对齐（只需调一次，之后可存预设！）**：
+   - 点悬浮小条上的 **「上传截图」**，选一张你手机锁屏键盘或支付键盘的参考图（如果是用另一台手机拍的，简单裁到屏幕边缘即可；**不传图也可以直接用内置的 `3×4` 九宫格定位框**）；
+   - 传完后会自动进入 **🟧 微调模式**（带防误触保护罩，此时拖拽绝对不会误点到手机！）：
+     - 完整全屏截图直接点 **「1:1 全屏」** 就会像素级对齐；
+     - 只截了键盘区域的图可以点 **「下半屏键盘」**，再用鼠标拖拽框体和四角手柄微调到严丝合缝，拉动滑块调整合适透明度；
+   - 点小条上的 **书签图标（保存预设）**，起个名字如 **`锁屏密码`** 或 **`微信支付`** 存下来。
+3. **锁定透传，隔着图直接点！**
+   - 点绿色按钮 **「锁定透传盲操」**（此时框体变青色，所有鼠标点击/触屏操作 100% 直接穿透到下层黑屏上）；
+   - 需要时把悬浮小条拖到一边或点折叠收成 1 行，照着半透明图上的 `1 2 3 4 5 6` 和「确认」直接点下去即可；下次遇到同样黑屏，点预设列表秒切秒用！
+
+---
+
+### 2.3 Windows 首页「USB 手机熄屏」控制台怎么用？（`P5`）
+
+如果你的备用安卓机平时就用 USB 数据线插在家里 Windows 电脑上供电，**不需要另外折腾命令行**：
+1. 打开 Windows 版 RustDesk，点击左侧栏 **「USB 手机熄屏」**；
+2. 顶部下拉框自动列出所有已连 USB 的手机（连多台手机时用序列号隔离，互不干扰）；
+3. 首次使用点 **「自动下载官方 scrcpy」**：内置 **6 个中国大陆可直连镜像源自动测速切换 + 实时进度条 + 官方 SHA-256 校验**，下载失败自动换源；
+4. 常用一键按钮：
+   - **「启动真熄屏操控」**：物理关闭手机屏幕和触摸屏，电脑窗口 60fps 丝滑操控，关掉窗口自动锁屏（若检测到手机正连着 RustDesk，会弹窗提醒并支持一键用兼容模式防冲突）；
+   - **「一键授权 RustDesk 永久录屏」**：写入 `PROJECT_MEDIA allow`，以后重启不再每次弹「是否允许录屏」；
+   - **「一键激活手机 Shizuku」**：手机重启后 Shizuku 掉了？远程连上家里电脑点一下这颗按钮直接复活！
+
+---
+
+## 三、进阶教程：把家里 NAS + 路由器 + 校园网安全打通
+
+> **核心安全思路（一句话懂）**：  
+> **千万别把远控端口、Windows 远程桌面（3389）、NAS 管理页直接暴露在公网上！**  
+> 只需要在路由器上开 **唯一 1 个 WireGuard 加密 UDP 端口**（没密钥的人扫不到也收不到任何回包，公网隐身），并且配好 **Split Tunnel（分流）**——连上后只有访问你家内网才走加密隧道，**刷网页、看知网、登学校教务系统、打视频会议全部照常本地直出，丝毫不卡顿！**
 
 ```mermaid
 flowchart TD
-    subgraph Remote["异地控制端（出差酒店 / 咖啡厅 / 居家办公 / 校园网 / 5G 热点）"]
-        C1["随身轻薄本 / 平板 / 手机\nWireGuard Split Tunnel + RustDesk 定制客户端"]
-        C2["本地直连流量\n日常上网 / 校园内网与知网 / 本地局域网（不绕回内网）"]
-        C1 -->|"本地路由直出"| C2
+    subgraph Remote["你在外地（宿舍 / 图书馆 / 酒店 / 高铁 / 5G 热点）"]
+        C1["随身笔记本 / 手机\n开 WireGuard 分流隧道 + RustDesk 定制版"]
+        C2["日常上网 / 知网 / 校园内网\n走本地网络直出（不绕路、不卡顿）"]
+        C1 -->|"本地直出"| C2
     end
 
-    subgraph Cloud["GitHub Cloud（自动化运维）"]
-        GHA["GitHub Actions: custom-build.yml\n每周日自动同步上游 + Patch + 云编译 APK & EXE"]
-        REL["GitHub Releases\narm64-v8a APK + x86_64 EXE"]
-        GHA --> REL
-    end
-
-    subgraph TargetNet["目标内网（家庭网络 / 授权办公网络 + 公网 IP + DDNS + 免费 SSL）"]
-        R["主路由器\n仅开放 1 个高位 UDP 端口（Silent Drop 隐身）"]
-        subgraph NAS["QNAP NAS（独立 Docker 卷 + 主业务卷）"]
-            WG["QVPN Service: WireGuard Server\nPrivate Key + Preshared Key 双密钥认证"]
-            RD["Docker: rustdesk-hbbs + rustdesk-hbbr\n强制 -k _ Ed25519 公私钥校验"]
-            VOL1["单卷零额外占用共享架构\n个人完全体 -> 只读 Bind Mount -> 普通共用 / 客厅 TV"]
+    subgraph TargetNet["家里 / 授权办公内网（有公网 IP + DDNS）"]
+        R["主路由器\n仅开放 1 个高位 UDP 端口（无密钥静默丢包）"]
+        subgraph NAS["NAS（如威联通 QNAP）"]
+            WG["WireGuard Server（免费）\n私钥 + 预共享密钥双认证"]
+            RD["RustDesk 中继 (hbbs + hbbr)\n强制 -k _ 密钥校验"]
         end
-        PC["被控 Windows 主力机 / 授权公司工位电脑\nP1 自动黑屏锁物理键鼠 + P2 零闪屏锁屏 + BIOS/WoL + 内网 RDP"]
-        AND["被控 Android 备用机\nP3 断开自动锁屏 + USB 常连 PC + scrcpy 物理熄屏与救回"]
-        TV["局域网只读终端（客厅电视 / 共享成员）\nSMB ABE 隐藏隔离，内核级只读防误删"]
+        PC["被控 Windows 电脑\n自动黑屏锁键鼠 + 断开锁屏 + 断电自启/WoL"]
+        AND["被控 Android 备用机\nUSB 连 PC 供电 + 熄屏防偷窥 + 三层黑屏盲输"]
     end
 
-    C1 ==>|"仅目标内网网段走 ChaCha20 加密隧道\nDDNS:51888/UDP"| R
-    R ==>|"Port Forwarding 1 条 UDP 规则"| WG
-    WG -->|"进入目标 LAN 192.168.x.0/24"| RD
-    WG -->|"内网直连 SMB / 工作资料读写"| VOL1
-    RD -->|"Ed25519 + NaCl 端到端加密远控（P1+P2 防偷窥锁屏）"| PC
-    RD -->|"无地区限制 + P3 断开自动锁屏"| AND
-    PC <-->|"USB 有线供电 + ADB / scrcpy 熄屏操控与应急救回"| AND
-    VOL1 -->|"局域网 SMB 只读访问（0 额外空间）"| TV
-    REL -.->|"下载更新定制客户端"| C1
-    REL -.->|"下载更新定制客户端"| PC
-    REL -.->|"下载更新定制客户端"| AND
+    C1 ==>|"仅访问家里网段走加密隧道"| R
+    R ==>|"1 条 UDP 端口转发"| WG
+    WG -->|"进入内网 192.168.x.0/24"| RD
+    RD -->|"端到端加密远控"| PC
+    RD -->|"端到端加密远控"| AND
+    PC <-->|"USB 有线供电 + scrcpy/ADB 远程救回"| AND
 ```
 
----
+### 典型适用场景速览
+- **💼 外出出差 / 酒店咖啡厅办公**：公共 Wi-Fi 全程加密回连，离开座位或合盖自动锁屏；
+- **🖥️ 异地远程授权公司工位电脑**：连入自动黑屏并锁死工位键鼠，路过同事看不到也点不动；
+- **🎓 大学校园网跨学期异地**：分流路由不耽误教务系统与知网，教学楼封 UDP 时有 3 级降级预案；
+- **🏫 寄宿高中 / 竞赛生校内收家中手机验证码**：机房电脑连家中常供电手机秒收短信 OTP，全程熄屏/极暗，用完自动锁屏。
 
-## 1. 原理解析与本 Fork 源码改动清单
-
-### 为什么原版提示「你的国家不支持手机远控」？
-审计全仓库源码及子模块 `libs/hbb_common` 可确认：**客户端本地源码中不存在任何国家/地区检测代码**。真正的触发链路在 `libs/hbb_common/src/config.rs` 中写死了默认官方公共服务器 `rs-ny.rustdesk.com`；只要使用 9 位数字 ID 连接，即使双方在同一局域网，客户端仍会向官方服务器发握手请求，由官方服务端按出口 IP 下发 `PunchHoleResponse.other_failure` 拒绝连接。**部署自建 `hbbs` + `hbbr`（或在局域网/VPN 内使用 Direct IP Access）即可从根本上解除该限制，同时解锁高码率（最高 2000%）与高帧率（最高 120 FPS）。**
-
-### 本仓库源码定制明细（由 `custom/apply_patches.py` 幂等维护）
-
-| 编号 | 修改目标 | 涉及源码文件 | 生效效果 |
-|---|---|---|---|
-| **B1** | 移除 Android 12s 防诈骗倒计时弹窗 | `flutter/lib/mobile/pages/server_page.dart` | 点击 `Start service` 或切换 `Screen Capture` 时直接启动，不再弹出 12 秒锁定的 Scam Warning Dialog。 |
-| **B2** | 精简 Android 服务启动多步引导弹窗 | `flutter/lib/models/server_model.dart` | 跳过冗余日志目录提示与文件传输引导向导，直接申请必要权限并启动服务（仍可在 Permissions 页按需修改共享路径）。 |
-| **E2** | 解锁 Desktop `hide_cm`（隐藏连接管理窗口） | `src/ipc.rs`、`flutter/lib/desktop/pages/desktop_setting_page.dart`、`flutter/lib/models/server_model.dart` | 解除开源自建 Server 下 `hide_cm` 仅限 Pro/Custom Client 的判断，并在桌面端 `Settings → Security` 重新显示勾选框（配合固定密码生效）。 |
-| **P1** | Windows 远控自动启用防偷窥隐私黑屏 + 锁本地键鼠 | `src/server/connection.rs` | 远控接入并解锁 Windows 桌面后（1 秒内自动触发，支持从锁屏解码切换至桌面时最多 3 次自动重试），自动拉起原生 Privacy Mode 1（`WDA_EXCLUDEFROMCAPTURE` 全黑置顶遮罩 + `WH_KEYBOARD_LL`/`WH_MOUSE_LL` 底层拦截本地物理鼠标键盘）：**物理显示器全黑且本地键鼠失效，远端控制画面 100% 清晰流畅**。控制端工具栏可随时手动临时关闭，被控端关闭 `Enable privacy mode` 权限则自动尊重不启用。 |
-| **P2** | 全平台默认开启断开自动锁屏 + Windows 零闪屏锁屏时序 | `src/server/connection.rs`、`src/common.rs` | 被控端与控制端默认开启 `Lock after session end`（工具栏仍可单次取消勾选）；仅对交互式远控会话生效（文件传输/端口转发/纯观看模式不误锁）；不仅涵盖正常断开与超时，**连校园 Wi-Fi 突然中断或直接合盖导致的视频/消息发送异常也会自动锁屏**；Windows 端强制采用 **先锁屏 + 保持黑屏遮罩 350ms → 再撤掉遮罩** 顺序，实现 **黑屏 → Windows 锁屏界面 零桌面闪屏切换**。 |
-| **P3** | Android 远控结束自动锁屏熄屏（API 28+） | `src/server/connection.rs`、`MainService.kt`、`flutter/lib/common/widgets/toolbar.dart` | 补齐原版 RustDesk 在 Android 端跳过 `lock_screen()` 的短板：断开远控时自动通过已开启的无障碍服务调用系统 `GLOBAL_ACTION_LOCK_SCREEN` 立即锁屏并熄屏，同时在控制端工具栏放开 Android 设备的 `Lock after session end` 开关（无需额外权限）。 |
-| **P4** | Android 端 Shizuku 真物理熄屏 + 极暗背光防偷窥兜底 | `AndroidPrivacyHelper.kt`、`DisplayPowerUserService.kt`、`IDisplayPowerService.aidl`、`MainService.kt`、`MainActivity.kt`、`server_page.dart`、`src/server/connection.rs` | 远控接入 Android 时自动启用防偷窥：<br>• 若手机已运行并授权 **Shizuku**（可在 Android 共享页面一键授权/开关），自动通过 `UID 2000` UserService 调用与 `scrcpy` 同款的 `DisplayControl`/`SurfaceControl.setDisplayPowerMode(0)`（兼容 Android 9–15+）直接关闭物理屏幕面板供电；<br>• 若未启用 Shizuku 或遇到特定 ROM 限制，自动无缝降级为 1×1 透明悬浮窗将物理背光压低至 `0.4%` 极暗（不影响远端录屏清晰度与无障碍操控），断开时清理并配合 `P3` 自动锁屏。 |
-| **P5** | Windows 端原生集成 USB 安卓真熄屏控制台（`scrcpy` + ADB 助手 + 大陆镜像源 + 黑屏盲输解锁/支付密码） | `flutter/lib/desktop/widgets/scrcpy_usb_dialog.dart`、`flutter/lib/desktop/pages/desktop_home_page.dart` | 在 RustDesk Windows 首页左侧栏直接内置 **「USB 手机熄屏」** 入口：支持**多台安卓设备按序列号（`-s`）独立选择与并发操控**、**自动检测已连接的 RustDesk 远控/真熄屏冲突并提供安全兼容模式**、**单设备防重复拉起与实时错误捕获**；内置 **中国大陆可访问 GitHub 镜像源自动优选 + 自定义镜像 + 实时进度条 + 官方 SHA-256 完整性校验**、**一键 ADB 授予永久录屏 / 激活 Shizuku**，以及 **「黑屏盲输密码 / 锁屏解锁」**（掩码临时内存输入、绝不落盘，支持支付黑屏直接逐位 `KEYCODE` 盲输与锁屏一键唤醒上滑解锁）。 |
-| **P6** | Windows 安装/卸载自动唤起 UAC 提权 | `src/ui_interface.rs`、`src/core_main.rs` | 点击「安装」以及执行 `--install`、`--uninstall`、`--silent-install` 等安装器入口时，若当前非管理员权限则**自动唤起系统 UAC 提权对话框**（普通便携模式运行不弹 UAC，取消提权保留当前窗口），彻底消除在 `C:\Windows\Temp` 创建临时目录时因权限不足导致的 `0xD0000022` 安装失败。 |
-| **P7** | Android 端 Shizuku 硬件级真键盘映射（支持锁屏 & 支付黑屏盲敲） | `IDisplayPowerService.aidl`、`DisplayPowerUserService.kt`、`AndroidPrivacyHelper.kt`、`InputService.kt` | 补齐原版 RustDesk 在 Android 13–15 上强依赖无障碍 `InputConnection` 导致**锁屏 PIN、支付宝/微信/银行 `FLAG_SECURE` 支付密码框、安全键盘与游戏/桌面完全映射不进电脑键盘**的痛点：利用已授权的 Shizuku（`UID 2000`）通过 `InputManagerGlobal`/`InputManager.injectInputEvent` 注入硬件级按键并自动归一化小键盘数字键（同时保留中文输入法 `commitText` 兼容，无 Shizuku 时无缝回退原版逻辑）。 |
-| **P8** | 免 ADB / 免 Shizuku 黑屏盲操参考截图与定位框（Desktop & Mobile 双端） | `flutter/lib/common/widgets/blind_overlay.dart`、`remote_toolbar.dart`、`desktop/pages/remote_page.dart`、`mobile/pages/remote_page.dart` | 专为 **ADB 掉线、无 Shizuku、或银行/支付自定义触控键盘拦截物理按键** 打造的终极黑屏盲操兜底：在远控工具栏一键开启定位框并**上传本地页面参考截图**（自动 1:1 贴合远端真实画面尺寸，随窗口缩放/旋转实时联动），支持**微调模式**（拖拽移动、四角缩放、防误触遮罩、`1:1 全屏 / 下半屏键盘 / 居中` 快捷对齐、3×4 九宫格标尺、透明度滑块、保存/切换多套本地预设如 `锁屏密码`/`微信支付`/`支付宝支付`）与**锁定透传模式**（`IgnorePointer` 100% 鼠标/触控点击穿透直达黑屏远端）。 |
-| **E4（可选）** | 允许 HTTPS API 保留 `:21114` 端口 | `custom/apply_patches.py --allow-https-21114` | **默认关闭**；仅当你自建 HTTPS API 且必须使用 `21114` 端口时，在手动触发 Workflow 时勾选开启即可。 |
-| **安全保留** | 防暴力破解 Rate Limit、未认证连接上限、防远程篡改 Settings、官方更新检查 | 保持原版未修改 | 确保个人自建客户端不降低任何原版抗攻击能力。 |
-
-> [!NOTE]
-> **关于「远控期间被控端保持锁屏/防偷窥」的操作系统原理说明**：
-> - **Windows 端（P1 + P2）**：Windows 内核不允许在 `Winlogon` 锁屏界面里直接运行交互式桌面应用，因此行业唯一完美解即 **Privacy Mode（隐私黑屏 + 屏蔽本地物理键鼠）**。本定制版在检测到你解锁 Windows 锁屏进入桌面后自动无感开启黑屏遮罩并封锁本地键鼠，操控结束后先锁屏再撤黑幕，家里旁边有人经过时既看不到画面也动不了鼠标键盘。
-> - **Android 端（P3 + P4 + P5）**：普通 Android App 沙箱无法直接给物理屏幕断电，因此本定制版提供**三层渐进方案**：① 默认断开瞬间自动锁屏熄屏（`P3`）+ 远控期间自动将物理背光压至 `0.4%` 极暗兜底（`P4`，零额外权限）；② 若手机开启并授权 **Shizuku**，可直接在 Android `Permissions` 页一键启用 **Shizuku 物理真熄屏（`P4`）**；③ 对 USB 常连 Windows PC 的备用安卓机，直接点 RustDesk Windows 首页左侧的 **「USB 手机熄屏」（`P5`）** 即可一键调用官方 `scrcpy -Sw --power-off-on-close` 实现零折腾物理真熄屏 + 物理触控断电，并支持一键 ADB 永久录屏授权与激活 Shizuku！
-
----
-
-## 2. 整套系统从 0 到 1 完整部署教程
-
-### Step 1（进阶 / 可选）：Fork 仓库并启用 GitHub Actions 云编译与每周自动同步
-
-> **普通使用者可直接跳过本步**，直接从 [Releases](../../releases/latest) 下载现成安装包。如果你希望完全自己从源码编译，或想在自己的账号下按周自动追踪上游新版，按以下流程操作即可。
-
-官方 `.github/workflows/flutter-build.yml` 每次会编译 15+ 个平台并强依赖官方私有签名 Secrets，在个人 Fork 上直接运行会失败。本仓库已**彻底清理 `.github/workflows/` 下全部 11 条上游冗余工作流**（仅将版本参考文件归档至 `.github/upstream-workflow-refs/`），只保留唯一的专属流水线 [`.github/workflows/custom-build.yml`](.github/workflows/custom-build.yml)：
-
-- **零本地编译环境**：100% 跑在 GitHub 云端 Runner（Ubuntu + Windows Server），**只打包你需要的 2 个产物**（内置 Google Maven Central Mirror 防 Android Gradle `HTTP 429` 限流与依赖缓存）：
-  - **Android `arm64-v8a` APK**：`rustdesk-<上游版本>-r<N>-arm64-v8a.apk`
-  - **Windows `x86_64` EXE**：`rustdesk-<上游版本>-r<N>-x86_64.exe`
-- **规范版本号与双语 Release Notes**：采用 **`v<上游版本>-r<N>`** 修订号自动递增规范（如 `v1.5.5-r1`、`v1.5.5-r2`），保留历史版本随时可回滚，自动生成「中文在前 + English Notes + SHA-256 校验码」发布说明。
-- **每周日自动同步上游新版（Auto Sync）**：每周日 UTC `02:00`（北京时间 `10:00`）自动检测 `rustdesk/rustdesk` 最新正式 Release → 动态解析上游依赖版本（[custom/resolve_upstream.py](custom/resolve_upstream.py)）→ 执行幂等补丁校验 → 自动编译并发布新版本至你的 **Releases**；若未来上游改版导致 Patch 冲突，15 秒内快速报错并自动创建一条 **Issue** 提醒更新补丁。
-
-#### 操作步骤
-1. **Fork 本仓库**到你自己的 GitHub 账号下；
-2. 打开你 Fork 仓库的 **Actions** 标签页，若提示 *"Workflows aren't being run on this forked repository"*，点击绿色按钮 **I understand my workflows, go ahead and enable them**；
-3. 手动触发首次构建：左侧点唯一的 **Custom Build (Android arm64-v8a & Windows x64 + Auto Sync)** → 右侧点 **Run workflow**：
-   - `source`：选 `fork_master`（编译当前仓库源码）或 `upstream_release`（实时拉取上游最新 Release 并打补丁）
-   - `build_android`：`true` / `build_windows`：`true`
-   - `allow_https_21114`：默认 `false`
-   - `revision`：留空自动递增（`r1`、`r2`…）；若只需定向更新某个已有修订号（如 `v1.5.5-r1`），填数字 `1` 即可
-4. 等待约 **25–45 分钟** 编译完成后，前往仓库 **Releases** 页面下载 `.apk` 和 `.exe`。
-   *(如需在本地或自建构建机加速编译，可参考原版 [docs/README-ZH.md](docs/README-ZH.md) 的本地/Docker 构建说明，或为个人私有/仅手动触发的工作流挂载 GitHub Self-hosted Runner。)*
-
-> [!TIP]
-> **如需通过本地 Git Push 推送你的自定义修改（最小权限原则）**：前往 GitHub `Settings → Developer settings → Personal access tokens → Fine-grained tokens` 生成限时（如 7 天）Token，**Repository access 务必只勾选当前单仓库**，仅授予 `Actions` / `Contents` / `Workflows` 三项 `Read and write`。Push 完成后即可**立即 Revoke（撤销）**——后续每周定时自动构建仅使用仓库内置的 `GITHUB_TOKEN`，不需要常驻任何 PAT。
-
----
-
-### Step 2：在 QNAP NAS 部署自建 RustDesk Server（`hbbs` + `hbbr`）
-
-推荐将服务端部署在独立的 Docker 数据卷（例如威联通第 2 卷 `/share/CACHEDEV2_DATA/rustdesk`），避免占满主业务盘。
-
-#### 1. 解决国内 NAS 拉取 Docker Hub 超时问题
-- **方法 A（推荐，原版镜像国内 Mirror 加速）**：拉取时使用国内反向代理加速前缀（内容与 Docker Hub 官方原版 SHA256 完全一致），例如：
-  - `docker.m.daocloud.io/rustdesk/rustdesk-server:latest`
-  - `docker.1ms.run/rustdesk/rustdesk-server:latest`
-  - `docker.xuanyuan.me/rustdesk/rustdesk-server:latest`
-  拉取成功后可 `docker tag <加速源镜像> rustdesk/rustdesk-server:latest` 固定为本地镜像。
-- **方法 B（零第三方加速站，离线 `.tar` 导入）**：在可直连 Docker Hub 的电脑执行 `docker pull --platform linux/amd64 rustdesk/rustdesk-server:latest`（ARM 架构 NAS 改用 `linux/arm64`）和 `docker save -o rustdesk-server.tar rustdesk/rustdesk-server:latest`，再通过 QNAP **Container Station → Images → Import** 导入。
-
-#### 2. Docker Compose 部署配置（强制 `-k _` 密钥校验）
-
-```yaml
-services:
-  hbbs:
-    container_name: rustdesk-hbbs
-    image: rustdesk/rustdesk-server:latest
-    # -k _ 强制启用 Ed25519 公私钥校验，未持公钥的公网扫描器无法接入
-    command: hbbs -k _
-    environment:
-      - TZ=Asia/Shanghai
-    volumes:
-      - /share/CACHEDEV2_DATA/rustdesk/data:/root
-    network_mode: host
-    depends_on:
-      - hbbr
-    restart: unless-stopped
-
-  hbbr:
-    container_name: rustdesk-hbbr
-    image: rustdesk/rustdesk-server:latest
-    command: hbbr -k _
-    environment:
-      - TZ=Asia/Shanghai
-    volumes:
-      - /share/CACHEDEV2_DATA/rustdesk/data:/root
-    network_mode: host
-    restart: unless-stopped
-```
-
-#### 3. 获取公钥并收紧私钥权限
-1. 启动容器 5 秒后，会在挂载目录 `data/` 下自动生成 `id_ed25519`（私钥，**绝不可泄露**）与 `id_ed25519.pub`（公钥，填入所有客户端的 **Key** 栏）；
-2. 建议将私钥文件权限收紧为 `chmod 600 data/id_ed25519`；
-3. **局域网 30 秒验证**：在同一 Wi-Fi 下的 Windows 和 Android 客户端打开 `Settings → Network → ID/Relay Server`，填入 **ID Server = `<NAS 内网 IP>`**、**Key = `<id_ed25519.pub 内容>`**，回到首页亮起绿点 **Ready** 即部署成功。
-
----
-
-### Step 3：多场景安全加密通道（DDNS + 免费 SSL + WireGuard Split Tunnel）
-
-**核心安全理念：最小暴露面（Minimal Attack Surface）**——路由器**不暴露** RustDesk `21115–21119`、**不暴露** Windows RDP `3389`、**不暴露** NAS 网页后台 `8081` 与 SMB `445`，**全网只暴露 1 个 WireGuard 高位 UDP 端口**。WireGuard 具备 **Silent Drop（静默丢包）**机制，无私钥的探测包连一个回包都收不到，公网视角近乎隐身。
-
-#### 1. 确认动态域名（DDNS）与免费 SSL Certificate
-- 在 QNAP **myQNAPcloud → DDNS** 开启二级域名（如 `<your-nas>.mycloudnas.com`），实时追踪公网 IP；
-- 在 **myQNAPcloud → SSL Certificate** 选用免费的 **Let's Encrypt** 证书并开启自动续签（每 90 天自动续期）。
-
-#### 2. 开启 QVPN Service 内置的免费 WireGuard Server
-> **注意区分**：QNAP **QVPN Service 3** 中的 **QuWAN Express** 是商业云 SD-WAN（带“试用版本”与流量订阅，且 Super Node 在中国大陆不可用），直接忽略即可；左侧 **`VPN 服务器 → WireGuard`** 是**永久免费、无 License 限制**的原生功能。
-
-1. 打开 **QVPN Service → VPN 服务器 → WireGuard**，勾选启用；
-2. 点击生成服务器密钥对，**Listen Port** 建议改为随机高位端口（如 **`51888`**，避免默认 `51820`）；VPN 子网保持默认（如 `198.18.7.0/24`）；
-3. 为每台随身设备（如 `Work-Laptop`、`Travel-Phone`）分别点击 **添加对等（Add Peer）**——**切忌多设备共用同一 Peer**，且务必为每个 Peer 生成 **Preshared Key（预共享密钥）**；
-4. **移动办公 & 校园网最关键配置：Split Tunnel（分流路由）**！在导出的 `.conf` 客户端配置文件中，将 `[Peer]` 下的 `AllowedIPs` 设为：
+### Step 1：配好 DDNS、免费 SSL 与 WireGuard 分流（以威联通 QNAP 为例）
+1. **动态域名 & 免费 HTTPS 证书**：在 **myQNAPcloud → DDNS** 开免费二级域名，在 **SSL Certificate** 选免费的 **Let's Encrypt** 并开启自动续签。
+2. **开启免费 WireGuard Server**：打开 **QVPN Service → 左侧「VPN 服务器 → WireGuard」**（⚠️ 忽略带“试用”的 `QuWAN Express`，左侧原版 WireGuard 永久免费！）：
+   - 端口建议改为高位随机端口（如 **`51888`**）；
+   - 给你的笔记本、手机**分别建独立 Peer**，务必勾选生成 **Preshared Key（预共享密钥）**。
+3. **关键一步：把客户端改成 Split Tunnel 分流**（编辑导出的 `.conf` 文件）：
    ```ini
    [Peer]
    PublicKey = <NAS_WireGuard_PublicKey>
-   PresharedKey = <Peer_PresharedKey>
-   Endpoint = <your-nas>.mycloudnas.com:51888
-   # 分流核心：仅目标内网网段与 VPN 子网走加密隧道！
-   # 酒店/咖啡厅日常上网、校园内网（教务/知网/图书馆）、视频会议全部走本地直出，不绕路不卡顿
+   PresharedKey = <该设备专属 PresharedKey>
+   Endpoint = <你的域名>.mycloudnas.com:51888
+   # 只让家里内网网段和 VPN 网段走隧道，日常上网/知网/校内网全走本地！
    AllowedIPs = 192.168.x.0/24, 198.18.7.0/24
    PersistentKeepalive = 25
    ```
-   > **注（远程公司内网电脑场景）**：若被控电脑位于**无公网 IP / 严禁开端口的公司内网**，可将该授权办公电脑的 RustDesk 客户端也指向你自建的 `hbbs`/`hbbr` 中继服务器（出差或在家通过自建中继端到端加密连接公司电脑，全程不经过官方公共服务器；此时请务必严格开启 Step 4 的全套防偷窥黑屏、自动锁屏、ID 白名单与离线 2FA！）。
-5. **路由器唯一需要添加的 1 条 Port Forwarding**：
-   - 先给 NAS 绑定静态 DHCP 内网 IP（如 `192.168.x.144`）；
-   - 新增 1 条端口转发：外部端口 **`51888`** → 内部 IP **`192.168.x.144`** → 内部端口 **`51888`** → 协议选 **仅 `UDP`**。
+4. **路由器只加 1 条端口转发**：给 NAS 绑固定内网 IP（如 `192.168.x.144`），转发外部 `51888` → NAS `51888`，协议选 **仅 `UDP`**。
+5. **如果酒店/教学楼封锁 UDP 怎么办？（3 级应急预案）**：
+   - **第 1 级（最快）**：随身手机切 5G 流量开热点给电脑连 WireGuard；
+   - **第 2 级（TCP 备选）**：路由器额外转发 RustDesk 的 `21115 (TCP)`、`21116 (TCP+UDP)`、`21117 (TCP)`，客户端 ID Server 改填域名（**此时务必开启下方「强密码 + 白名单 + 离线 2FA」**）；
+   - **第 3 级（冷备）**：NAS 装 Tailscale 开启 `--advertise-routes=192.168.x.0/24` 走 TCP 443 穿透，平时关着应急才开。
 
-#### 3. 酒店 / 咖啡厅 / 公司访客网 / 教学楼封锁 UDP 时的 3 级应急降级方案
-部分酒店 Wi-Fi、企业访客网络或高校教学楼 Firewall 会对 UDP 限速或封死，按优先级准备降级路径：
-- **L1（最简，0 改动）**：随身手机开 **4G/5G 热点**连笔记本，通过蜂窝网络直连 WireGuard；
-- **L2（TCP 备选直连 / 跨网连公司电脑常用）**：若长期所在网络封死 UDP，或需要让公司内网授权电脑直接注册到你的自建中继，可在路由器映射 RustDesk 的 **`21115 (TCP)`、`21116 (TCP+UDP)`、`21117 (TCP)`**，并将客户端 ID Server 改为 `<your-nas>.mycloudnas.com`（此模式下**必须**严格落实 Step 4 的全套零验证码强认证与白名单！）；
-- **L3（可选冷备通道）**：在 NAS 部署 Tailscale 并开启子网路由（`tailscale up --advertise-routes=192.168.x.0/24`），利用 TCP 443 DERP 中继穿透极严防火墙（平时关闭，仅应急启用）。
+### Step 2：没备用手机收短信？零短信强认证加固清单
+在每台被控电脑/手机上按顺序勾好这 4 项，安全拉满：
+1. **固定强密码**：`Settings → Security → Password` 选 **Use permanent password**，用离线密码本 **KeePassXC** 生成 20 位以上随机密码（关闭一次性密码）；
+2. **ID 白名单**：`Settings → Security → Use ID whitelisting` 里只填你自己随身设备的 RustDesk ID，陌生设备直接拒之门外；
+3. **离线 2FA + 永久信任设备**（公网直连或远程公司电脑必开）：开启 **Enable 2FA** 把密钥存入随身 **KeePassXC**，同时开 **Enable trusted devices** 并将有效期设为 **`0`（永不过期）**，出发前连一次勾选 **Trust this device**；
+4. **关闭高风险选项**：保持 `Allow insecure TLS fallback` 关闭，桌面端禁止远端改 Settings。
 
----
+### Step 3：长期无人值守不失联「双三保险」
+- **被控 Windows 电脑（三保险）**：
+  1. 主板 BIOS 开启 **`Restore on AC Power Loss = Power On`**（停电来电自动开机）+ 网卡 **Wake-on-LAN（远程唤醒）**；
+  2. RustDesk 必须安装为 **Windows Service**，系统电源设为**永不休眠**；
+  3. 仅在局域网内开启 Windows 远程桌面（RDP，**绝不映射公网 3389**），连上 WireGuard 后可作为应急第二通道。
+- **被控 Android 手机（三保险）**：
+  1. 用 USB 数据线常插家里 Windows 电脑供电，并开启手机电池保护（如限充 80%）；
+  2. 电池优化设为**不受限制**、允许自启动和后台弹窗、多任务加锁、开无障碍服务，并用首页「USB 手机熄屏」点一次 **「一键授权永久录屏」**；
+  3. 万一手机重启掉后台，随时远控家里电脑 → 点 **「USB 手机熄屏」** 一键拉起 `scrcpy` 救回手机、激活 Shizuku！
 
-### Step 4：零短信验证码强认证 & 工位/家用防偷窥加固（Windows & Android）
+<details>
+<summary>📂 进阶选读：QNAP NAS 单卷多用户「0 额外空间」只读共享架构（Bind Mount + SMB ABE + 硬链接）</summary>
 
-在出差、移动办公或校园环境中往往没有备用手机收短信验证码，且受控电脑可能摆放在**开放式公司工位**或**家人常经过的桌面**，按以下清单加固所有被控设备：
+如果家里的 NAS 主卷既有个人私密资料，又想零额外占用共享给家人或客厅电视播放，同时防误删：
+- **核心原理**：同卷执行 `mount --bind 源目录 目标目录 && mount -o remount,ro,bind 目标目录`（0 字节额外占用、新增文件秒同步，内核级强制只读防删改）；
+- **隐身隔离**：SMB 全局与共享开启 `access based share enum = yes`（ABE），客厅电视账号只看得到影视文件夹，完全看不到个人和 Docker 共享；
+- **重启自愈 & 不唤醒休眠盘**：用 `crontab` 每 2 分钟仅比对内存里的 `/proc/mounts` 自动补挂，并配合 `/etc/rcK.d/` 关机前自动卸载，避免固件更新报 `target is busy`；
+- **单文件分享**：隐私目录里的个别文件可用同卷 `ln` / `cp -al` 一键硬链接分享，删链接绝不影响原文件。
 
-1. **网络参数**（走 WireGuard 主力方案时）：
-   - `ID Server`：`<NAS 内网 IP>`（如 `192.168.x.144`；若跨公网中继连公司电脑则填 `<your-nas>.mycloudnas.com`）
-   - `Relay Server`：留空（自动回退到同地址 `21117`）
-   - `Key`：`<id_ed25519.pub 公钥>`
-2. **仅固定强密码访问**：`Settings → Security → Password` 中选择 **Accept sessions via password** + **Use permanent password**，用开源离线密码管理器 **KeePassXC** 生成 **20 位以上高强度随机密码**（关闭一次性随机密码）。
-3. **ID Whitelisting（控制端白名单）**：在 `Settings → Security → Use ID whitelisting` 中只填入你随身笔记本、平板与手机的 RustDesk ID，直接拦截一切未知 ID 探测。
-4. **（公网映射 / 远程公司电脑必选）离线 2FA + Trusted Devices 永不过期**：
-   - 在被控端开启 **Enable 2FA**，把 TOTP Secret 存进随身设备的离线 **KeePassXC**（无需短信、无需第二部手机）；
-   - 开启 **Enable trusted devices** 并将 **Trust duration (days)** 设为 **`0`（Never expire）**；
-   - **出发前 / 在工位时**用随身设备连一次被控电脑并勾选 **Trust this device**——外出后随身设备凭加密 Device Token + 强密码直连，任何陌生设备即使拿到密码也无法登入。
-5. **工位/家用隐私防偷窥与自动锁屏（本 Fork P1/P2/P3 已内置）**：
-   - Windows 被控端确保已安装为 **Windows Service**，且 `Settings → Security → Permissions` 中的 **Enable privacy mode** 保持开启；连接并解锁桌面后将自动黑屏并屏蔽本地物理键鼠（公司同事或家人经过看不到画面也动不了鼠标键盘），断开 / 酒店 Wi-Fi 掉线 / 突然合盖后自动零闪屏锁屏；
-   - 按需勾选 **Hide connection management window（E2 已解锁）**，减少工位屏幕提示干扰；
-   - Android 被控端开启无障碍服务后，断开远控将自动触发 `GLOBAL_ACTION_LOCK_SCREEN` 锁屏熄屏。
-6. **保持关闭不安全开关**：确保 `Allow insecure TLS fallback` 关闭、桌面端禁止远程修改 Settings。
-
----
-
-### Step 5：长期外出 / 跨学期无人值守防失联（双三保险）
-
-#### Windows 主力机 / 办公电脑（三保险）
-1. **防断电停机（BIOS + WoL）**：主板 BIOS 开启 **`Restore on AC Power Loss = Power On`**（停电复电自动开机）；同时开启网卡 **Wake-on-LAN (WoL)**，万一误点关机，连上 WireGuard 后打开 NAS 或路由器后台向电脑 MAC 发送魔术包一键远程开机。
-2. **防锁屏/重启掉线（Service 模式）**：安装 RustDesk Windows 版时务必点击 **Install** 安装为**系统服务（Windows Service）**，锁屏界面/刚开机未登录前即可直接远控输密码解锁，解锁后 `P1` 自动接管隐私黑屏；电源计划设为 **永不休眠（Never Sleep）**。
-3. **应急第二通道（内网 RDP）**：在 Windows 专业版开启远程桌面（RDP，仅限局域网，**绝不映射公网 3389**）——连上 WireGuard 后，即使 RustDesk 进程意外崩溃也能通过 `mstsc` 连内网 IP 救回。
-
-#### Android 备用机（三保险）
-1. **供电与电池保护**：用数据线常连 Windows PC 的 USB 口持续供电，系统开启电池保护/充电上限（如 80%）防止长期满电鼓包。
-2. **彻底免重启重新点“允许录屏”弹窗**：离家/出发前在 Windows 上执行一次 ADB 授权：
-   ```powershell
-   adb shell appops set com.carriez.flutter_hbb PROJECT_MEDIA allow
-   ```
-   并在手机系统设置里：关闭电池优化（设为**不受限制**）、允许自启动与后台弹出界面、多任务界面加锁、开启无障碍辅助服务。
-3. **终极有线救命兜底 & 物理熄屏操作（`scrcpy`）**：因手机已通过 USB 连在 Windows 上并开启了 USB 调试（勾选始终信任本机），哪怕长期外出期间安卓系统升级或杀后台导致 RustDesk 掉线，随时远控 Windows → 打开 `scrcpy` 即可直接在电脑屏幕上操控手机并重新拉起 RustDesk；若希望操作手机时**手机物理屏幕完全熄灭且物理触控失效**，只需运行 `scrcpy --turn-screen-off --stay-awake --power-off-on-close`！
+</details>
 
 ---
 
-### Step 6：QNAP NAS 单卷多用户与零额外物理存储共享架构
+## 四、常见问题速查（遇到问题先看这里）
 
-典型家庭/个人 NAS 往往在主数据卷（`DataVol1`）上有 3 类角色：
-- **个人完全体账号（如 `user_main`）**：持有全部学习/工作/软件/影视/敏感凭证文件，拥有读写权限；
-- **普通共用账号（如 `user_shared`）**：需要直接用个人库里的常用资料，但**不能增加双倍物理磁盘占用**、**绝对不能删改原文件**、且**必须隔离敏感凭证与个人照片**；
-- **局域网电视账号（如 `tv`）**：只需要只读播放影视目录，且连上 SMB 时界面不能杂乱。
-
-#### 为什么选用「内核级只读 Bind Mount + SMB ABE + 一键硬链接」？
-- **0 字节额外存储 + 实时同步**：同一卷下执行 `mount --bind SRC DST && mount -o remount,ro,bind DST`，新增文件秒同步，物理磁盘占用增量为 `0 MB`；
-- **内核级防误删**：相比普通 Symlink（易因源目录 `777` 权限导致普通用户越权删除原文件，且 File Station 往往拦截跨共享软链），只读 Bind Mount 在 Linux VFS 内核层强制返回 `Read-only file system`，同时 100% 兼容 SMB、File Station 与电视播放器；
-- **SMB 隐身隔离（ABE）**：对全局与所有共享开启 `access based share enum = yes`，并将 `tv` 加入 `Public` / `home` 的 `invalid users`，电视连入 SMB 时只看到唯一的影视共享文件夹，普通用户根本看不到个人私密共享与 Docker 共享；
-- **重启自愈 & 关机安全卸载（不唤醒休眠硬盘、不触发安全中心告警）**：
-  - 将挂载清单 `mounts.conf`（格式 `源目录|目标目录`）与管理脚本存放于独立卷；
-  - 通过 `/etc/config/crontab` 每 2 分钟仅比对内存中的 `/proc/mounts`（纯内存操作，**不唤醒休眠硬盘**，NAS 重启后 1–2 分钟内自动恢复全部只读挂载）；
-  - 脚本自动维护 `/etc/rcK.d/K01vol1_bind_umount` 关机卸载钩子，在 QTS 关机/升级固件卸载磁盘卷前先干净卸载所有子挂载点，避免 `target is busy` 报错；
-- **按需零散单文件硬链接（`zlink.sh`）**：针对未整目录挂载的隐私目录里的个别文件，使用同卷 `ln`（文件）/ `cp -al`（目录）一键零占用硬链接至目标共享目录，删除链接绝不影响原文件。
-
----
-
-## 3. 多场景高频故障排查速查表（Troubleshooting）
-
-| 现象 | 常见原因 | 解决方案 |
+| 遇到什么问题？ | 为什么会这样？ | 怎么 1 分钟解决？ |
 |---|---|---|
-| 连上 WireGuard 后，**打不开校园内网/知网，或公司/酒店网络异常变慢** | 客户端 `AllowedIPs` 填成了 `0.0.0.0/0`（全局代理把所有流量都绕回目标路由器了） | 改为 **Split Tunnel**：`AllowedIPs = <目标内网网段>/24, <VPN子网>/24`。 |
-| 酒店/咖啡厅/公司访客网/教学楼连 WireGuard **握手无响应（无 Latest handshake）** | ① 当前网络封锁或限速 UDP；② 路由器未转发对应 UDP 端口；③ DDNS 刚换公网 IP 未刷新 | 先切手机 5G 热点秒测：5G 通而当前 Wi-Fi 不通即被防火墙封 UDP，切 5G 热点或启用 L2/L3 应急通道；若 5G 也不通，检查路由器 UDP 转发与 DDNS 解析 IP。 |
-| 远控公司或家里 Windows 电脑时 **没有自动黑屏防偷窥** | ① 被控端未以 **Windows Service（Install）** 运行或权限不足；② 被控端关闭了 `Enable privacy mode`；③ 电脑尚停留在 Windows 锁屏页 | 先输入 Windows PIN/密码解锁进桌面（`P1` 会在解锁后 1 秒内自动黑屏）；确认已安装为 Windows Service 且 `Settings → Security → Permissions → Enable privacy mode` 为开启状态。 |
-| 客户端底部不显示绿点 **Ready** 或报 **Key mismatch** | ① 未先开 WireGuard 却填了 NAS 内网 IP；② `Key` 复制漏掉末尾 `=` 号或多了空格；③ 未重启服务端容器 | 先确认 WireGuard 握手成功，再核对 `id_ed25519.pub` 整行 Base64（通常以 `=` 结尾，共 44 字符）。 |
-| 连安卓手机提示「你的国家不支持手机远控」 | 客户端仍连着默认官方服务器 `rs-ny.rustdesk.com`（手机或电脑有一端没填自建 ID Server） | **两端**（控制端 + 被控手机）都必须填入同一个自建 ID Server 与 Key。 |
-| 备用手机在异地突然连不上或黑屏 | 手机系统重启/清理后台导致 RustDesk 停止或录屏权限重置 | 远控有线连接该手机的 Windows PC → 打开 `scrcpy`（加 `-Sw` 可熄屏操作）重新拉起 RustDesk，必要时补跑一次 `adb appops PROJECT_MEDIA allow`。 |
-| NAS 频繁弹出 NTP 同步失败或存储空间/安全中心告警 | ① 国内连 `pool.ntp.org` 超时；② 系统卷剩余空间不足 5% 会同时触发空间告警与安全中心扫描异常 | ① 将 QNAP NTP 改为 `ntp.aliyun.com`；② 在「存储与快照总管」为过满的卷在线扩容或清理大文件，再运行一次安全中心扫描。 |
+| **手机输锁屏密码或微信/支付宝付款时画面变黑** | Android 系统底层防截屏保护（`FLAG_SECURE`），原版和所有无 Root 录屏都会黑 | 用本版三层盲输入：① 开 Shizuku 直接敲电脑键盘；② 插 USB 用首页「黑屏盲输密码」；③ **ADB 掉线直接点工具栏 `[ ]` 定位框传截图透传盲点**！ |
+| **无线连手机时，电脑键盘打不进字/数字** | 原版在 Android 13–15 上遇到密码框/桌面会丢弃键盘事件 | 升级到 `v1.5.5-r3` 及以上版本并给手机开启 **Shizuku**（`P7` 硬件级键盘注入）；小米需开「USB 调试（安全设置）」，OPPO/一加需关「禁止权限监控」。 |
+| **Windows 点「安装」报错 `0xD0000022`（无法访问 `Windows\Temp`）** | 普通权限启动便携版无权写入系统临时目录 | 升级到 `v1.5.5-r2` 及以上版本（`P6` 已自动唤起 UAC 管理员提权弹窗，点「是」即可）。 |
+| **「USB 手机熄屏」里下载 `scrcpy` 卡住不动** | 国内直连 GitHub Releases 易超时 | 升级到 `v1.5.5-r2` 及以上版本，已内置 6 个大陆高速镜像源自动切换，也支持手动填入自定义加速前缀。 |
+| **连上 WireGuard 后打不开校园网/知网，或刷网页很慢** | 客户端配置里 `AllowedIPs` 填成了 `0.0.0.0/0`（全局代理） | 改成 **Split Tunnel 分流**：`AllowedIPs = <家里网段>/24, <VPN网段>/24`。 |
+| **远控 Windows 电脑没有自动黑屏** | ① 没点「安装」装成系统服务；② 关闭了 `Enable privacy mode`；③ 电脑还停在锁屏页 | 先输密码解锁进桌面（解锁后 1 秒内自动黑屏），并确认已安装为 Windows Service 且开启了隐私模式权限。 |
+| **连手机依然提示「你的国家不支持手机远控」** | 控制端或被控端有一边没填自建服务器，还在连官方服务器 | **电脑端和手机端两边**都必须填同一个自建 `ID Server` 和 `Key`。 |
+| **底部不亮绿点 `Ready` 或提示 `Key mismatch`** | 没先开 WireGuard 却填了内网 IP，或复制 `Key` 时漏了末尾的 `=` | 先确认 WireGuard 握手正常，再完整核对 44 位公钥（含末尾 `=`，不要带多余空格）。 |
 
 ---
 
-## 4. 安全维护基线清单
+## 五、底层改动清单与 Fork 云编译（开发者查阅）
 
-- [ ] **GitHub Token 即用即撤**：Push 完代码并确认 Actions 启动后，立刻撤销临时 Fine-grained Token；
-- [ ] **NAS SSH 即用即关**：日常维护完毕后关闭 QNAP SSH，并删除临时维护账号；
-- [ ] **关闭多余公网暴露**：待 WireGuard 稳定运行后，关闭 myQNAPcloud 的 UPnP 自动路由器端口映射，把 NAS 管理后台也收进 WireGuard 内网；
-- [ ] **离线备份关键密钥**：将 `id_ed25519` 私钥与 KeePassXC 密码库离线备份至本地加密盘，切勿提交到任何 Git 仓库。
+<details>
+<summary>🔧 点此展开完整源码补丁清单（<code>B1–P8</code>，由 <code>custom/apply_patches.py</code> 幂等维护）</summary>
+
+| 编号 | 功能说明 | 涉及源码文件 | 底层实现要点 |
+|---|---|---|---|
+| **B1** | 去 Android 12 秒防诈倒计时 | `flutter/lib/mobile/pages/server_page.dart` | 点击 `Start service` / `Screen Capture` 直接启动，移除 12s 锁定弹窗。 |
+| **B2** | 精简 Android 服务启动弹窗 | `flutter/lib/models/server_model.dart` | 跳过冗余日志目录与文件传输向导，保留系统必要权限弹窗。 |
+| **E2** | 解锁 Desktop `hide_cm` | `src/ipc.rs`、`desktop_setting_page.dart`、`server_model.dart` | 解除开源自建 Server 下的 Pro/Custom Client 限制，桌面端设置页直接显示开关。 |
+| **P1** | Windows 自动防偷窥黑屏 + 锁物理键鼠 | `src/server/connection.rs` | 远控解锁桌面后 1s 内自动拉起 Privacy Mode 1（`WDA_EXCLUDEFROMCAPTURE` + 底层拦截物理键鼠），支持工具栏手动临时关闭并尊重宿主机权限设置。 |
+| **P2** | 全平台默认断开自动锁屏 + 零闪屏时序 | `src/server/connection.rs`、`src/common.rs` | 默认勾选 `Lock after session end`（仅交互会话、多端并发防误锁、含异常断网/合盖触发），Windows 强制先锁屏再延时 350ms 撤黑幕。 |
+| **P3** | Android 断开自动锁屏熄屏（API 28+） | `src/server/connection.rs`、`MainService.kt`、`toolbar.dart` | 通过无障碍服务调用 `GLOBAL_ACTION_LOCK_SCREEN`，并在控制端工具栏放开开关。 |
+| **P4** | Android Shizuku 物理真熄屏 + 极暗兜底 | `AndroidPrivacyHelper.kt`、`DisplayPowerUserService.kt`、`IDisplayPowerService.aidl`、`MainService.kt`、`MainActivity.kt`、`server_page.dart`、`connection.rs` | 授权 Shizuku 后经 `UID 2000` UserService 调用 `DisplayControl`/`SurfaceControl.setDisplayPowerMode(0)`（兼容 Android 9–15+，支持多会话计数与实时切换）；无 Shizuku 时自动降级 `0.4%` 极暗背光。 |
+| **P5** | Windows 内置 USB 安卓真熄屏控制台 + ADB 盲输 | `scrcpy_usb_dialog.dart`、`desktop_home_page.dart` | 多设备 `-s` 选控、活跃 RustDesk/scrcpy 冲突保护、6 个中国大陆镜像源自动切换 + SHA-256 校验、一键 ADB 永久录屏/激活 Shizuku、掩码临时内存 ADB `KEYCODE` 盲输支付/解锁密码。 |
+| **P6** | Windows 安装/卸载自动唤起 UAC 提权 | `src/ui_interface.rs`、`src/core_main.rs` | 触发 `--install` / `--uninstall` / `--silent-install` 等入口时非管理员自动 `ShellExecuteW("runas")`（带 `--uac-elevated` 防循环），彻底解决 `0xD0000022`。 |
+| **P7** | Android Shizuku 硬件级真键盘映射 | `IDisplayPowerService.aidl`、`DisplayPowerUserService.kt`、`AndroidPrivacyHelper.kt`、`InputService.kt` | 经 `UID 2000 InputManagerGlobal`/`InputManager.injectInputEvent` 注入硬件级按键并归一化小键盘 `NUMPAD_0..9`，修复 Android 13–15 锁屏/支付黑屏及无 `InputConnection` 场景键盘失效（保留中文 IME 兼容）。 |
+| **P8** | 免 ADB / 免 Shizuku 黑屏盲操参考截图与定位框 | `flutter/lib/common/widgets/blind_overlay.dart`、`remote_toolbar.dart`、`desktop/pages/remote_page.dart`、`mobile/pages/remote_page.dart` | 基于 `CanvasModel` 实时画布坐标 1:1 映射，支持上传本地截图、防误触微调模式（拖拽移动/四角缩放/3×4 九宫格/透明度/多预设本地保存）与 `IgnorePointer` 100% 点击透传盲操，Desktop & Mobile 双端内置。 |
+| **E4** | （可选）允许 HTTPS API 保留 `:21114` | `custom/apply_patches.py --allow-https-21114` | 默认关闭；手动触发 Workflow 时按需勾选。 |
+
+</details>
+
+<details>
+<summary>☁️ 点此展开：如何 Fork 本仓库并启用 GitHub Actions 免费云编译 & 每周自动同步上游</summary>
+
+本仓库已清理全部 11 条上游冗余工作流，仅保留唯一的精简流水线 [`.github/workflows/custom-build.yml`](.github/workflows/custom-build.yml)（内置 Google Maven Mirror 防 Gradle `HTTP 429` 限流与依赖缓存）：
+
+1. **Fork 本仓库**到你自己的 GitHub 账号下；
+2. 打开你 Fork 仓库的 **Actions** 标签页，点击绿色按钮 **I understand my workflows, go ahead and enable them**；
+3. 左侧点 **Custom Build (Android arm64-v8a & Windows x64 + Auto Sync)** → 右侧点 **Run workflow**：
+   - `source`：`fork_master`（编译当前仓库源码）或 `upstream_release`（实时拉取上游最新 Release 并自动打补丁）；
+   - `build_android` / `build_windows`：默认均为 `true`；
+   - `revision`：留空自动递增版本号（`v1.5.5-r1` → `r2` → `r3`…）；
+4. 等待约 **25–45 分钟** 即可在仓库 **Releases** 页面下载双端安装包；
+5. **每周日自动追踪上游**：每周日北京时间 `10:00`（UTC `02:00`）自动检测 `rustdesk/rustdesk` 最新 Release → 解析上游依赖版本（[custom/resolve_upstream.py](custom/resolve_upstream.py)）→ 跑幂等补丁校验 → 自动发版；如未来上游改版导致 Patch 冲突，会自动建一条 **Issue** 提醒更新。
+
+> **安全提醒**：如使用本地 Git Push 推送修改，建议使用单仓库限时 Fine-grained Token（仅开 `Actions`/`Contents`/`Workflows` R/W），用完立刻 Revoke；日常每周自动构建仅依赖仓库内置 `GITHUB_TOKEN`。
+
+</details>
 
 ---
 
 ## 原版 RustDesk 说明
 
-本项目基于开源 [RustDesk](https://github.com/rustdesk/rustdesk) 构建，如需查看上游原版完整构建指南、目录结构与多语言文档，请参阅 [docs/README-ZH.md](docs/README-ZH.md) 与 [上游官方仓库](https://github.com/rustdesk/rustdesk)。
+本项目基于开源 [RustDesk](https://github.com/rustdesk/rustdesk)（AGPL-3.0）构建，完整上游构建说明与多语言文档请参阅 [docs/README-ZH.md](docs/README-ZH.md) 与 [上游官方仓库](https://github.com/rustdesk/rustdesk)。
