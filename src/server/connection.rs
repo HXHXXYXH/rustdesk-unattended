@@ -420,6 +420,10 @@ pub struct Connection<'a> {
     auto_privacy_pending: bool,
     #[cfg(windows)]
     auto_privacy_attempts: u8,
+    #[cfg(windows)]
+    auto_privacy_unlocked_at: Option<Instant>,
+    #[cfg(windows)]
+    auto_privacy_next_retry: Option<Instant>,
     control_permissions: Option<ControlPermissions>,
     last_test_delay: Option<Instant>,
     network_delay: u32,
@@ -666,6 +670,10 @@ impl Connection<'_> {
             auto_privacy_pending: true,
             #[cfg(windows)]
             auto_privacy_attempts: 0,
+            #[cfg(windows)]
+            auto_privacy_unlocked_at: None,
+            #[cfg(windows)]
+            auto_privacy_next_retry: None,
             control_permissions,
             last_test_delay: None,
             network_delay: 0,
@@ -1284,20 +1292,45 @@ impl Connection<'_> {
                         && !conn.disable_keyboard
                         && conn.privacy_mode
                         && privacy_mode::is_privacy_mode_supported()
-                        && !crate::platform::windows::is_logon_screen()
                     {
-                        if privacy_mode::is_in_privacy_mode() {
+                        if crate::platform::windows::is_logon_screen() {
+                            conn.auto_privacy_unlocked_at = None;
+                        } else if privacy_mode::is_in_privacy_mode() {
                             conn.auto_privacy_pending = false;
-                        } else if conn.auto_privacy_attempts < 3 {
-                            conn.auto_privacy_attempts += 1;
-                            let impl_key = privacy_mode::get_cur_impl_key()
-                                .unwrap_or_else(|| privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone());
-                            conn.turn_on_privacy(impl_key).await;
-                            if privacy_mode::is_in_privacy_mode() || conn.auto_privacy_attempts >= 3 {
-                                conn.auto_privacy_pending = false;
-                            }
                         } else {
-                            conn.auto_privacy_pending = false;
+                            let unlocked_at = *conn
+                                .auto_privacy_unlocked_at
+                                .get_or_insert_with(Instant::now);
+                            let settle_ok = unlocked_at.elapsed()
+                                >= std::time::Duration::from_millis(1200);
+                            let retry_ok = conn
+                                .auto_privacy_next_retry
+                                .map_or(true, |t| Instant::now() >= t);
+                            if settle_ok && retry_ok {
+                                if conn.auto_privacy_attempts < 3 {
+                                    conn.auto_privacy_attempts += 1;
+                                    let impl_key = privacy_mode::get_cur_impl_key()
+                                        .unwrap_or_else(|| {
+                                            privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone()
+                                        });
+                                    // Suppress transient error popups on attempts 1-2 while the
+                                    // broker window resets across unlock or display wake.
+                                    let suppress_err = conn.auto_privacy_attempts < 3;
+                                    conn.turn_on_privacy_inner(impl_key, suppress_err).await;
+                                    if privacy_mode::is_in_privacy_mode()
+                                        || conn.auto_privacy_attempts >= 3
+                                    {
+                                        conn.auto_privacy_pending = false;
+                                    } else {
+                                        conn.auto_privacy_next_retry = Some(
+                                            Instant::now()
+                                                + std::time::Duration::from_millis(1500),
+                                        );
+                                    }
+                                } else {
+                                    conn.auto_privacy_pending = false;
+                                }
+                            }
                         }
                     }
                     #[cfg(target_os = "android")]
@@ -1313,6 +1346,11 @@ impl Connection<'_> {
                             Some(&conn_id),
                             None,
                         );
+                        conn.send(crate::common::make_privacy_mode_msg(
+                            back_notification::PrivacyModeState::PrvOnSucceeded,
+                            "privacy_mode_impl_mag".to_owned(),
+                        ))
+                        .await;
                     }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
@@ -5052,6 +5090,41 @@ impl Connection<'_> {
         {
             self.auto_privacy_pending = false;
         }
+        #[cfg(target_os = "android")]
+        {
+            self.android_privacy_pending = false;
+            let conn_id = self.inner.id().to_string();
+            let impl_key = if t.impl_key.is_empty() {
+                "privacy_mode_impl_mag".to_owned()
+            } else {
+                t.impl_key
+            };
+            if t.on {
+                let _ = scrap::android::call_main_service_set_by_name(
+                    "privacy_on",
+                    Some(&conn_id),
+                    None,
+                );
+                self.send(crate::common::make_privacy_mode_msg(
+                    back_notification::PrivacyModeState::PrvOnSucceeded,
+                    impl_key,
+                ))
+                .await;
+            } else {
+                let _ = scrap::android::call_main_service_set_by_name(
+                    "privacy_off",
+                    None,
+                    Some(&conn_id),
+                );
+                self.send(crate::common::make_privacy_mode_msg(
+                    back_notification::PrivacyModeState::PrvOffSucceeded,
+                    impl_key,
+                ))
+                .await;
+            }
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
         if t.on {
             self.turn_on_privacy(t.impl_key).await;
         } else {
@@ -5429,14 +5502,20 @@ impl Connection<'_> {
     }
 
     async fn turn_on_privacy(&mut self, impl_key: String) {
+        self.turn_on_privacy_inner(impl_key, false).await;
+    }
+
+    async fn turn_on_privacy_inner(&mut self, impl_key: String, suppress_error: bool) {
         if !self.is_authed_remote_conn() || !self.privacy_mode {
             #[cfg(windows)]
             self.privacy_preparation.take();
-            let msg_out = crate::common::make_privacy_mode_msg(
-                back_notification::PrivacyModeState::PrvOnFailedDenied,
-                impl_key,
-            );
-            self.send(msg_out).await;
+            if !suppress_error {
+                let msg_out = crate::common::make_privacy_mode_msg(
+                    back_notification::PrivacyModeState::PrvOnFailedDenied,
+                    impl_key,
+                );
+                self.send(msg_out).await;
+            }
             return;
         }
 
@@ -5452,17 +5531,21 @@ impl Connection<'_> {
                     "Failed to prepare privacy mode: {}",
                     error
                 );
-                self.send(crate::common::make_privacy_mode_msg_with_details(
-                    back_notification::PrivacyModeState::PrvOnFailed,
-                    error.to_string(),
-                    impl_key,
-                ))
-                .await;
+                if !suppress_error {
+                    self.send(crate::common::make_privacy_mode_msg_with_details(
+                        back_notification::PrivacyModeState::PrvOnFailed,
+                        error.to_string(),
+                        impl_key,
+                    ))
+                    .await;
+                }
                 return;
             }
         };
 
+        let mut is_error = false;
         let msg_out = if !privacy_mode::is_privacy_mode_supported() {
+            is_error = true;
             crate::common::make_privacy_mode_msg_with_details(
                 back_notification::PrivacyModeState::PrvNotSupported,
                 "Unsupported. 1 Multi-screen is not supported. 2 Please confirm the license is activated.".to_string(),
@@ -5506,6 +5589,7 @@ impl Connection<'_> {
                                 impl_key,
                             )
                         } else {
+                            is_error = true;
                             log::error!(
                                 "Check privacy mode failed: {}, turn off privacy mode.",
                                 &err_msg
@@ -5518,6 +5602,7 @@ impl Connection<'_> {
                             )
                         }
                     } else {
+                        is_error = true;
                         crate::common::make_privacy_mode_msg(
                             back_notification::PrivacyModeState::PrvOnFailed,
                             impl_key,
@@ -5525,6 +5610,7 @@ impl Connection<'_> {
                     }
                 }
                 Some(Err(e)) => {
+                    is_error = true;
                     log::error!("Failed to turn on privacy mode. {}", e);
                     if privacy_mode::is_in_privacy_mode() {
                         // Use this connection's ID so a failed request cannot disable another
@@ -5538,14 +5624,19 @@ impl Connection<'_> {
                         impl_key,
                     )
                 }
-                None => crate::common::make_privacy_mode_msg_with_details(
-                    back_notification::PrivacyModeState::PrvOffFailed,
-                    "Not supported".to_string(),
-                    impl_key,
-                ),
+                None => {
+                    is_error = true;
+                    crate::common::make_privacy_mode_msg_with_details(
+                        back_notification::PrivacyModeState::PrvOffFailed,
+                        "Not supported".to_string(),
+                        impl_key,
+                    )
+                }
             }
         };
-        self.send(msg_out).await;
+        if !(suppress_error && is_error) {
+            self.send(msg_out).await;
+        }
     }
 
     async fn turn_off_privacy(&mut self, impl_key: String) {

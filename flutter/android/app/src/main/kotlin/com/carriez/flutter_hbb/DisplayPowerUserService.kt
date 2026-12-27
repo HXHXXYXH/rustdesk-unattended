@@ -7,6 +7,7 @@ import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyCharacterMap
@@ -14,6 +15,7 @@ import android.view.KeyEvent
 import androidx.annotation.Keep
 import dalvik.system.PathClassLoader
 import java.lang.reflect.Method
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
@@ -21,10 +23,10 @@ import kotlin.system.exitProcess
  * 1. [P4] Mirrors scrcpy's DisplayControl / SurfaceControl reflection across Android 9-15+
  *    so RustDesk can cut power to the physical screen panel (`POWER_MODE_OFF = 0`) while
  *    keeping the OS awake and virtual display streaming cleanly.
- * 2. [P7] Injects hardware-level KeyEvents via InputManagerGlobal / InputManager
- *    (`INJECT_INPUT_EVENT_MODE_ASYNC = 0`) so PC keyboard typing works natively even on
- *    FLAG_SECURE lock screen PIN pads, Alipay/WeChat/bank payment keypads, and Android 13-15
- *    views without an Accessibility InputConnection.
+ * 2. [P7] Injects hardware-level KeyEvents via InputManagerGlobal / InputManager (with
+ *    setDisplayId(0), FLAG_FROM_SYSTEM, matching downTime, WAIT_FOR_FINISH + /system/bin/input
+ *    fallback) AND supports wireless one-shot blind PIN/payment input & lock-screen unlock
+ *    (`runBlindInput`) without requiring USB ADB.
  */
 @Keep
 @SuppressLint("PrivateApi", "BlockedPrivateApi", "SoonBlockedPrivateApi", "DiscouragedPrivateApi")
@@ -35,6 +37,15 @@ class DisplayPowerUserService : IDisplayPowerService.Stub {
 
     @Volatile
     private var cachedInjectMethod: Method? = null
+
+    @Volatile
+    private var cachedSetDisplayIdMethod: Method? = null
+
+    @Volatile
+    private var setDisplayIdResolved: Boolean = false
+
+    @Volatile
+    private var lastKeyDownTime: Long = 0L
 
     @Keep
     constructor() : super()
@@ -52,24 +63,169 @@ class DisplayPowerUserService : IDisplayPowerService.Stub {
 
     override fun injectKeyEvent(action: Int, keyCode: Int, metaState: Int): Boolean {
         if (keyCode <= 0) return false
+        val now = SystemClock.uptimeMillis()
+        val downTime = if (action == KeyEvent.ACTION_DOWN) {
+            lastKeyDownTime = now
+            now
+        } else {
+            val prev = lastKeyDownTime
+            if (prev > 0L && now - prev < 10_000L) prev else now
+        }
+        val ok = injectSingleKeyEventInternal(downTime, now, action, keyCode, metaState)
+        if (ok) return true
+
+        // Fallback to UID 2000 `/system/bin/input keyevent` on ACTION_DOWN if direct
+        // InputManager reflection is blocked on a specific ROM (e.g. HarmonyOS / HyperOS).
+        if (action == KeyEvent.ACTION_DOWN && metaState == 0) {
+            return execShellInput("keyevent", keyCode.toString())
+        }
+        return false
+    }
+
+    override fun runBlindInput(
+        unlockMode: Boolean,
+        keyCodes: IntArray?,
+        pressEnter: Boolean,
+        delayMs: Int
+    ): Boolean {
+        val codes = keyCodes ?: IntArray(0)
+        val clampedDelay = delayMs.coerceIn(0, 400).toLong()
+        return try {
+            if (unlockMode) {
+                // Wake logical screen (KEYCODE_WAKEUP = 224) and swipe up to reveal lock PIN pad.
+                if (!injectKeyTap(KeyEvent.KEYCODE_WAKEUP)) {
+                    execShellInput("keyevent", "224")
+                }
+                Thread.sleep(400L)
+                execShellInput("swipe", "500", "1800", "500", "600", "300")
+                Thread.sleep(500L)
+            }
+
+            var allOk = true
+            for (idx in codes.indices) {
+                val kc = codes[idx]
+                if (kc <= 0) continue
+                val ok = injectKeyTap(kc) || execShellInput("keyevent", kc.toString())
+                if (!ok) {
+                    allOk = false
+                }
+                if (clampedDelay > 0L && idx + 1 < codes.size) {
+                    Thread.sleep(clampedDelay)
+                }
+            }
+
+            if (pressEnter) {
+                if (clampedDelay > 0L) {
+                    Thread.sleep(80L)
+                }
+                val okEnter = injectKeyTap(KeyEvent.KEYCODE_ENTER) ||
+                    execShellInput("keyevent", KeyEvent.KEYCODE_ENTER.toString())
+                if (!okEnter) {
+                    allOk = false
+                }
+            }
+            allOk
+        } catch (t: Throwable) {
+            Log.w(TAG, "runBlindInput(unlock=$unlockMode, len=${codes.size}) error: ${t.message}")
+            false
+        }
+    }
+
+    private fun injectKeyTap(keyCode: Int, metaState: Int = 0): Boolean {
+        val downTime = SystemClock.uptimeMillis()
+        val downOk = injectSingleKeyEventInternal(
+            downTime,
+            downTime,
+            KeyEvent.ACTION_DOWN,
+            keyCode,
+            metaState
+        )
+        if (!downOk) return false
+        try {
+            Thread.sleep(15L)
+        } catch (_: InterruptedException) {
+        }
+        val upTime = SystemClock.uptimeMillis()
+        return injectSingleKeyEventInternal(
+            downTime,
+            upTime,
+            KeyEvent.ACTION_UP,
+            keyCode,
+            metaState
+        )
+    }
+
+    private fun injectSingleKeyEventInternal(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        keyCode: Int,
+        metaState: Int
+    ): Boolean {
         return try {
             val pair = ensureInputManager() ?: return false
-            val now = SystemClock.uptimeMillis()
             val event = KeyEvent(
-                now,
-                now,
+                downTime,
+                eventTime,
                 action,
                 keyCode,
                 0,
                 metaState,
                 KeyCharacterMap.VIRTUAL_KEYBOARD,
                 0,
-                0,
+                KeyEvent.FLAG_FROM_SYSTEM,
                 InputDevice.SOURCE_KEYBOARD
             )
-            (pair.second.invoke(pair.first, event, 0) as? Boolean) ?: false
+            applyDefaultDisplayId(event)
+            // Mode 2 = INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH (matches `/system/bin/input`).
+            val okSync = try {
+                (pair.second.invoke(pair.first, event, INJECT_MODE_WAIT_FOR_FINISH) as? Boolean)
+                    ?: false
+            } catch (_: Throwable) {
+                false
+            }
+            if (okSync) return true
+            (pair.second.invoke(pair.first, event, INJECT_MODE_ASYNC) as? Boolean) ?: false
         } catch (t: Throwable) {
-            Log.w(TAG, "injectKeyEvent(action=$action, keyCode=$keyCode, meta=$metaState) failed: ${t.message}")
+            Log.w(TAG, "injectSingleKeyEventInternal(action=$action, keyCode=$keyCode) failed: ${t.message}")
+            false
+        }
+    }
+
+    private fun applyDefaultDisplayId(event: InputEvent) {
+        if (!setDisplayIdResolved) {
+            setDisplayIdResolved = true
+            cachedSetDisplayIdMethod = try {
+                InputEvent::class.java.getMethod("setDisplayId", java.lang.Integer.TYPE)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        try {
+            cachedSetDisplayIdMethod?.invoke(event, Display.DEFAULT_DISPLAY)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun execShellInput(vararg args: String): Boolean {
+        return try {
+            val cmd = ArrayList<String>(args.size + 1)
+            cmd.add("/system/bin/input")
+            for (a in args) cmd.add(a)
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val finished = proc.waitFor(4, TimeUnit.SECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    false
+                } else {
+                    proc.exitValue() == 0
+                }
+            } else {
+                proc.waitFor() == 0
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "execShellInput failed: ${t.message}")
             false
         }
     }
@@ -251,5 +407,7 @@ class DisplayPowerUserService : IDisplayPowerService.Stub {
 
     companion object {
         private const val TAG = "DisplayPowerUserSvc"
+        private const val INJECT_MODE_ASYNC = 0
+        private const val INJECT_MODE_WAIT_FOR_FINISH = 2
     }
 }

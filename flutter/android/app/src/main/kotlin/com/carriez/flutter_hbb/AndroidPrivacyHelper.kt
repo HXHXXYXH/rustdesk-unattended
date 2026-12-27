@@ -19,6 +19,7 @@ import android.view.WindowManager
 import rikka.shizuku.Shizuku
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -46,6 +47,7 @@ object AndroidPrivacyHelper {
     private const val POWER_MODE_NORMAL = 2
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val blindInputExecutor = Executors.newSingleThreadExecutor()
     private val activeSessions: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val bindLock = Any()
     private var dimOverlayView: View? = null
@@ -306,16 +308,54 @@ object AndroidPrivacyHelper {
         }
     }
 
-    private fun getOrBindService(appCtx: Context): IDisplayPowerService? {
+    /**
+     * [P7] Wireless blind PIN/payment input & lock-screen wake+swipe+unlock via Shizuku
+     * (UID 2000). Runs asynchronously on a single background worker so Rust FFI / UI threads
+     * never block, and never logs any keyCodes or secrets.
+     */
+    fun runBlindInputAsync(
+        context: Context,
+        unlockMode: Boolean,
+        keyCodes: IntArray,
+        pressEnter: Boolean,
+        delayMs: Int
+    ): Boolean {
+        if (!isShizukuGranted()) {
+            Log.w(TAG, "runBlindInputAsync ignored: Shizuku not running or not granted")
+            return false
+        }
+        val appCtx = context.applicationContext
+        val normalized = IntArray(keyCodes.size) { idx -> normalizeKeyCode(keyCodes[idx]) }
+        val safeDelay = delayMs.coerceIn(0, 400)
+        blindInputExecutor.execute {
+            try {
+                val svc = getOrBindService(appCtx, waitMs = 1200L)
+                if (svc == null) {
+                    Log.w(TAG, "runBlindInputAsync: failed to bind DisplayPowerUserService")
+                    return@execute
+                }
+                val ok = svc.runBlindInput(unlockMode, normalized, pressEnter, safeDelay)
+                Log.i(TAG, "Shizuku runBlindInput(unlock=$unlockMode, len=${normalized.size}) => $ok")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Shizuku runBlindInput failed: ${t.message}")
+                powerService = null
+            } finally {
+                normalized.fill(0)
+            }
+        }
+        return true
+    }
+
+    private fun getOrBindService(appCtx: Context, waitMs: Long = 350L): IDisplayPowerService? {
         val cached = powerService
         if (cached != null && cached.asBinder().pingBinder()) {
             return cached
         }
         val latch = ensureServiceBound(appCtx, null)
-        // Never block the Android UI main thread; Rust FFI key callbacks run on worker threads.
+        // Never block the Android UI main thread; Rust FFI key callbacks & blindInputExecutor run off-main.
         if (latch != null && Looper.myLooper() != Looper.getMainLooper()) {
             try {
-                latch.await(350, TimeUnit.MILLISECONDS)
+                latch.await(waitMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
             }
         }
@@ -345,7 +385,7 @@ object AndroidPrivacyHelper {
                     .daemon(false)
                     .processNameSuffix("display_power")
                     .debuggable(false)
-                    .version(2)
+                    .version(3)
                 boundArgs = args
                 isBinding = true
                 Shizuku.bindUserService(args, serviceConnection)

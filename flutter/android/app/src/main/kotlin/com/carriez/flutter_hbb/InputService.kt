@@ -74,6 +74,7 @@ const val LONG_TAP_DELAY = 200L
 class InputService : AccessibilityService() {
 
     companion object {
+        private const val SHIZUKU_BLIND_PREFIX = "\u001eRDSK_SHIZUKU_BLIND:"
         var ctx: InputService? = null
         val isOpen: Boolean
             get() = ctx != null
@@ -448,6 +449,16 @@ class InputService : AccessibilityService() {
         val keyEvent = KeyEvent.parseFrom(data)
         val keyboardMode = keyEvent.getMode()
 
+        // [P7] Intercept wireless Shizuku blind PIN/unlock control payload BEFORE logging
+        // so masked PIN/password keycodes never appear in logcat or leak into text fields.
+        if (keyEvent.hasSeq()) {
+            val rawSeq = keyEvent.getSeq()
+            if (rawSeq.startsWith(SHIZUKU_BLIND_PREFIX)) {
+                handleShizukuBlindPayload(rawSeq.substring(SHIZUKU_BLIND_PREFIX.length))
+                return
+            }
+        }
+
         var textToCommit: String? = null
 
         // [down] indicates the key's state(down or up).
@@ -455,12 +466,10 @@ class InputService : AccessibilityService() {
         // https://github.com/rustdesk/rustdesk/blob/3a7594755341f023f56fa4b6a43b60d6b47df88d/flutter/lib/models/input_model.dart#L688
         if (keyEvent.hasSeq()) {
             textToCommit = keyEvent.getSeq()
-        } else if (keyboardMode == KeyboardMode.Legacy) {
-            if (keyEvent.hasChr() && (keyEvent.getDown() || keyEvent.getPress())) {
-                val chr = keyEvent.getChr()
-                if (chr != null) {
-                    textToCommit = String(Character.toChars(chr))
-                }
+        } else if (keyEvent.hasChr() && (keyEvent.getDown() || keyEvent.getPress())) {
+            val chr = keyEvent.getChr()
+            if (chr != null && chr > 0) {
+                textToCommit = String(Character.toChars(chr))
             }
         } else if (keyboardMode == KeyboardMode.Translate) {
         } else {
@@ -485,6 +494,10 @@ class InputService : AccessibilityService() {
         // FLAG_SECURE payment screens, and apps without an active Accessibility InputConnection.
         // Non-ASCII text (e.g. Chinese IME characters) continues to use inputConnection.commitText below.
         if (AndroidPrivacyHelper.isShizukuGranted()) {
+            // Skip the paired KEY_UP of a character event whose KEY_DOWN already injected DOWN+UP.
+            if (textToCommit == null && keyEvent.hasChr() && !keyEvent.getDown() && !keyEvent.getPress()) {
+                return
+            }
             val asciiText = textToCommit?.takeIf {
                 it.isNotEmpty() && it.all { ch -> ch.code in 0x20..0x7E || ch == '\n' || ch == '\t' }
             }
@@ -553,6 +566,22 @@ class InputService : AccessibilityService() {
                 }
             }
         }
+    }
+
+    private fun handleShizukuBlindPayload(payload: String) {
+        // Format: <mode>:<pressEnter 0|1>:<delayMs>:<comma-separated keycodes>
+        val parts = payload.split(":", limit = 4)
+        if (parts.size < 4) return
+        val unlockMode = parts[0] == "unlock"
+        val pressEnter = parts[1] == "1"
+        val delayMs = parts[2].toIntOrNull() ?: 80
+        val keyCodes = parts[3]
+            .split(",")
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it > 0 }
+            .toIntArray()
+        if (keyCodes.isEmpty() && !unlockMode && !pressEnter) return
+        AndroidPrivacyHelper.runBlindInputAsync(this, unlockMode, keyCodes, pressEnter, delayMs)
     }
 
     private fun tryHandleVolumeKeyEvent(event: KeyEventAndroid): Boolean {

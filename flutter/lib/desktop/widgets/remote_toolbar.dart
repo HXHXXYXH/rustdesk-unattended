@@ -821,6 +821,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     }
     if (!isWeb) {
       toolbarItems.add(_BlindOverlayMenu(id: widget.id, ffi: widget.ffi));
+      toolbarItems.add(_ShizukuBlindInputMenu(ffi: widget.ffi));
     }
 
     toolbarItems.add(Obx(() {
@@ -1013,6 +1014,31 @@ class _BlindOverlayMenu extends StatelessWidget {
             : _ToolbarTheme.hoverInactiveColor,
       );
     });
+  }
+}
+
+class _ShizukuBlindInputMenu extends StatelessWidget {
+  final FFI ffi;
+  const _ShizukuBlindInputMenu({Key? key, required this.ffi}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (!ffi.ffiModel.isPeerAndroid) return const Offstage();
+    return _IconMenuButton(
+      icon: SizedBox(
+        width: _ToolbarTheme.buttonSize,
+        height: _ToolbarTheme.buttonSize,
+        child: const Icon(
+          Icons.dialpad,
+          color: Colors.white,
+          size: 16,
+        ),
+      ),
+      tooltip: '黑屏 Shizuku 无线键入 / 锁屏解锁',
+      onPressed: () => showShizukuBlindInputDialog(context, ffi),
+      color: _ToolbarTheme.inactiveColor,
+      hoverColor: _ToolbarTheme.hoverInactiveColor,
+    );
   }
 }
 

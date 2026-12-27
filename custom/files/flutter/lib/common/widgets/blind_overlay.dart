@@ -12,6 +12,7 @@ import 'package:provider/provider.dart';
 import '../../common.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
+import '../../models/platform_model.dart';
 
 /// Persisted reference-screenshot positioning preset for blind touch operation
 /// on FLAG_SECURE black screens (lock screen PIN pads, Alipay/WeChat/bank payment
@@ -750,6 +751,7 @@ class BlindOverlayLayer extends StatelessWidget {
               top: clampedPillTop,
               child: _BlindOverlayControlBar(
                 state: state,
+                ffi: ffi,
                 maxWidth: maxPillWidth,
                 viewport: viewport,
               ),
@@ -932,12 +934,14 @@ class _PositioningFramePainter extends CustomPainter {
 /// positioning box itself is locked in click-through mode).
 class _BlindOverlayControlBar extends StatelessWidget {
   final BlindOverlaySessionState state;
+  final FFI ffi;
   final double maxWidth;
   final Size viewport;
 
   const _BlindOverlayControlBar({
     Key? key,
     required this.state,
+    required this.ffi,
     required this.maxWidth,
     required this.viewport,
   }) : super(key: key);
@@ -1321,6 +1325,13 @@ class _BlindOverlayControlBar extends StatelessWidget {
                               active: showGrid,
                               onTap: () => state.showGrid.value = !showGrid,
                             ),
+                            if (ffi.ffiModel.isPeerAndroid)
+                              _QuickChip(
+                                label: 'Shizuku键入',
+                                active: true,
+                                onTap: () =>
+                                    showShizukuBlindInputDialog(context, ffi),
+                              ),
                           ],
                         ),
                       ],
@@ -1527,6 +1538,250 @@ class _SavePresetDialogState extends State<_SavePresetDialog> {
         ElevatedButton(
           onPressed: _submit,
           child: const Text('保存预设'),
+        ),
+      ],
+    );
+  }
+}
+
+/// [P7] Wireless Shizuku blind PIN/payment input & lock-screen unlock dialog.
+/// Sends an end-to-end encrypted control payload over RustDesk's existing
+/// sessionInputString channel to Android `InputService.kt` -> `DisplayPowerUserService`
+/// (UID 2000), working 100% wirelessly without USB cable or host ADB.
+Future<void> showShizukuBlindInputDialog(
+  BuildContext context,
+  FFI ffi,
+) async {
+  if (!ffi.ffiModel.isPeerAndroid) {
+    showToast('当前远控目标不是 Android 设备');
+    return;
+  }
+  await showDialog<void>(
+    context: context,
+    builder: (_) => _ShizukuBlindInputDialog(ffi: ffi),
+  );
+}
+
+class _ShizukuBlindInputDialog extends StatefulWidget {
+  final FFI ffi;
+  const _ShizukuBlindInputDialog({required this.ffi});
+
+  @override
+  State<_ShizukuBlindInputDialog> createState() =>
+      _ShizukuBlindInputDialogState();
+}
+
+class _ShizukuBlindInputDialogState extends State<_ShizukuBlindInputDialog> {
+  static const String _shizukuBlindPrefix = '\u001eRDSK_SHIZUKU_BLIND:';
+
+  final TextEditingController _secretCtrl = TextEditingController();
+  String _mode = 'payment'; // 'payment' | 'unlock'
+  bool _pressEnter = false;
+  bool _slowTyping = true;
+  bool _showSecret = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _secretCtrl.clear();
+    _secretCtrl.dispose();
+    super.dispose();
+  }
+
+  int? _charToAndroidKeyCode(String ch) {
+    if (ch.length != 1) return null;
+    final code = ch.codeUnitAt(0);
+    if (code >= 48 && code <= 57) {
+      return 7 + (code - 48); // KEYCODE_0 (7) .. KEYCODE_9 (16)
+    }
+    if (code >= 97 && code <= 122) {
+      return 29 + (code - 97); // KEYCODE_A (29) .. KEYCODE_Z (54)
+    }
+    if (code >= 65 && code <= 90) {
+      return 29 + (code - 65);
+    }
+    switch (ch) {
+      case ' ':
+        return 62;
+      case '-':
+        return 69;
+      case '=':
+        return 70;
+      case '[':
+        return 71;
+      case ']':
+        return 72;
+      case '\\':
+        return 73;
+      case ';':
+        return 74;
+      case '\'':
+        return 75;
+      case '/':
+        return 76;
+      case ',':
+        return 55;
+      case '.':
+        return 56;
+      default:
+        return null;
+    }
+  }
+
+  void _submit() {
+    final secret = _secretCtrl.text;
+    if (secret.isEmpty && _mode != 'unlock') {
+      setState(() => _errorText = '请输入要盲输的数字 PIN 或密码');
+      return;
+    }
+    final codes = <int>[];
+    for (int i = 0; i < secret.length; i++) {
+      final kc = _charToAndroidKeyCode(secret[i]);
+      if (kc == null) {
+        setState(() => _errorText = '包含暂不支持的字符，请仅输入数字、字母或常见符号');
+        return;
+      }
+      codes.add(kc);
+    }
+    final delayMs = _slowTyping ? 80 : 20;
+    final payload =
+        '$_shizukuBlindPrefix$_mode:${_pressEnter ? 1 : 0}:$delayMs:${codes.join(',')}';
+    final count = codes.length;
+    _secretCtrl.clear();
+    bind.sessionInputString(sessionId: widget.ffi.sessionId, value: payload);
+    Navigator.of(context).pop();
+    showToast(
+      _mode == 'unlock'
+          ? '已发送无线 Shizuku 锁屏唤醒解锁指令（共 $count 位，不留明文）'
+          : '已发送无线 Shizuku 黑屏盲输指令（共 $count 位，不留明文）',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Row(
+        children: const [
+          Icon(Icons.dialpad, size: 22),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '黑屏 Shizuku 无线键入 / 锁屏解锁',
+              style: TextStyle(fontSize: 16),
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              DropdownButtonFormField<String>(
+                value: _mode,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: '使用场景',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                items: const [
+                  DropdownMenuItem(
+                    value: 'payment',
+                    child: Text('支付 / 黑屏密码框直接盲输（不唤醒不上滑）'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'unlock',
+                    child: Text('锁屏一键唤醒 + 上滑 + 密码解锁'),
+                  ),
+                ],
+                onChanged: (v) {
+                  if (v == null) return;
+                  setState(() {
+                    _mode = v;
+                    _pressEnter = (v == 'unlock');
+                    _errorText = null;
+                  });
+                },
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _secretCtrl,
+                autofocus: true,
+                obscureText: !_showSecret,
+                enableSuggestions: false,
+                autocorrect: false,
+                decoration: InputDecoration(
+                  labelText: '数字 PIN / 密码（掩码不落盘）',
+                  hintText: '直接输入后回车发送（走无线 Shizuku 硬件通道）',
+                  errorText: _errorText,
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                  suffixIcon: IconButton(
+                    tooltip: _showSecret ? '隐藏明文' : '临时显示明文',
+                    icon: Icon(
+                      _showSecret ? Icons.visibility_off : Icons.visibility,
+                      size: 18,
+                    ),
+                    onPressed: () =>
+                        setState(() => _showSecret = !_showSecret),
+                  ),
+                ),
+                onChanged: (_) {
+                  if (_errorText != null) setState(() => _errorText = null);
+                },
+                onSubmitted: (_) => _submit(),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 12,
+                runSpacing: 4,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Checkbox(
+                        value: _pressEnter,
+                        onChanged: (v) =>
+                            setState(() => _pressEnter = v ?? false),
+                      ),
+                      const Text('末尾按回车 (Enter)', style: TextStyle(fontSize: 12)),
+                    ],
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Checkbox(
+                        value: _slowTyping,
+                        onChanged: (v) =>
+                            setState(() => _slowTyping = v ?? true),
+                      ),
+                      const Text('逐键间隔 80ms（防漏键）',
+                          style: TextStyle(fontSize: 12)),
+                    ],
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '🔒 无需 USB 线或电脑 ADB：通过 RustDesk 端到端加密通道直达手机端 Shizuku（UID 2000）执行硬件级 KeyCode 注入（与方式 B 同权限）；发送后立即清空内存，不落盘、不进日志。需手机端已激活并授权 Shizuku。',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _submit,
+          icon: const Icon(Icons.bolt, size: 16),
+          label: Text(_mode == 'unlock' ? '无线唤醒解锁' : '立即 Shizuku 键入'),
         ),
       ],
     );

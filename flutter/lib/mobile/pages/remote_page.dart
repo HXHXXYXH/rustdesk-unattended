@@ -873,6 +873,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 BlindOverlayManager.instance.session(id).toggleVisibility();
               },
             ),
+            if (gFFI.ffiModel.isPeerAndroid)
+              TTextMenu(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: const [
+                    Icon(Icons.dialpad, size: 18),
+                    SizedBox(width: 8),
+                    Text('黑屏 Shizuku 无线键入 / 锁屏解锁'),
+                  ],
+                ),
+                onPressed: () {
+                  setState(() => _showEdit = false);
+                  showShizukuBlindInputDialog(context, gFFI);
+                },
+              ),
           ];
     final leadingMenus = [...blindOverlayMenus, ...mobileActionMenus];
 

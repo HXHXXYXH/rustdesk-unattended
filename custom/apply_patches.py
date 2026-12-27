@@ -319,7 +319,7 @@ def main() -> int:
     }""",
     )
 
-    # 4a. [P1+P2] Connection struct: add Windows auto_privacy_pending & retry counter
+    # 4a. [P1+P2] Connection struct: add Windows auto_privacy_pending, retry counter & settle timers
     patch_file(
         root,
         "src/server/connection.rs",
@@ -339,6 +339,10 @@ def main() -> int:
     auto_privacy_pending: bool,
     #[cfg(windows)]
     auto_privacy_attempts: u8,
+    #[cfg(windows)]
+    auto_privacy_unlocked_at: Option<Instant>,
+    #[cfg(windows)]
+    auto_privacy_next_retry: Option<Instant>,
     control_permissions: Option<ControlPermissions>,""",
     )
 
@@ -359,13 +363,17 @@ def main() -> int:
             auto_privacy_pending: true,
             #[cfg(windows)]
             auto_privacy_attempts: 0,
+            #[cfg(windows)]
+            auto_privacy_unlocked_at: None,
+            #[cfg(windows)]
+            auto_privacy_next_retry: None,
             control_permissions,
             last_test_delay: None,
             network_delay: 0,
             lock_after_session_end: true,""",
     )
 
-    # 4c. [P1] Auto-activate Windows Privacy Mode once interactive desktop is unlocked (with up to 3 attempts across Winlogon->Desktop switch)
+    # 4c. [P1] Auto-activate Windows Privacy Mode once interactive desktop settles (1.2s grace + silent retries on attempts 1-2)
     patch_file(
         root,
         "src/server/connection.rs",
@@ -388,25 +396,50 @@ def main() -> int:
                         && !conn.disable_keyboard
                         && conn.privacy_mode
                         && privacy_mode::is_privacy_mode_supported()
-                        && !crate::platform::windows::is_logon_screen()
                     {
-                        if privacy_mode::is_in_privacy_mode() {
+                        if crate::platform::windows::is_logon_screen() {
+                            conn.auto_privacy_unlocked_at = None;
+                        } else if privacy_mode::is_in_privacy_mode() {
                             conn.auto_privacy_pending = false;
-                        } else if conn.auto_privacy_attempts < 3 {
-                            conn.auto_privacy_attempts += 1;
-                            let impl_key = privacy_mode::get_cur_impl_key()
-                                .unwrap_or_else(|| privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone());
-                            conn.turn_on_privacy(impl_key).await;
-                            if privacy_mode::is_in_privacy_mode() || conn.auto_privacy_attempts >= 3 {
-                                conn.auto_privacy_pending = false;
-                            }
                         } else {
-                            conn.auto_privacy_pending = false;
+                            let unlocked_at = *conn
+                                .auto_privacy_unlocked_at
+                                .get_or_insert_with(Instant::now);
+                            let settle_ok = unlocked_at.elapsed()
+                                >= std::time::Duration::from_millis(1200);
+                            let retry_ok = conn
+                                .auto_privacy_next_retry
+                                .map_or(true, |t| Instant::now() >= t);
+                            if settle_ok && retry_ok {
+                                if conn.auto_privacy_attempts < 3 {
+                                    conn.auto_privacy_attempts += 1;
+                                    let impl_key = privacy_mode::get_cur_impl_key()
+                                        .unwrap_or_else(|| {
+                                            privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.clone()
+                                        });
+                                    // Suppress transient error popups on attempts 1-2 while the
+                                    // broker window resets across unlock or display wake.
+                                    let suppress_err = conn.auto_privacy_attempts < 3;
+                                    conn.turn_on_privacy_inner(impl_key, suppress_err).await;
+                                    if privacy_mode::is_in_privacy_mode()
+                                        || conn.auto_privacy_attempts >= 3
+                                    {
+                                        conn.auto_privacy_pending = false;
+                                    } else {
+                                        conn.auto_privacy_next_retry = Some(
+                                            Instant::now()
+                                                + std::time::Duration::from_millis(1500),
+                                        );
+                                    }
+                                } else {
+                                    conn.auto_privacy_pending = false;
+                                }
+                            }
                         }
                     }""",
     )
 
-    # 4d. [P1] Manual toolbar privacy toggle overrides auto_privacy_pending
+    # 4d. [P1+P4] Manual toolbar privacy toggle overrides auto_privacy_pending & controls Android screen-off directly
     patch_file(
         root,
         "src/server/connection.rs",
@@ -423,10 +456,308 @@ def main() -> int:
         {
             self.auto_privacy_pending = false;
         }
+        #[cfg(target_os = "android")]
+        {
+            self.android_privacy_pending = false;
+            let conn_id = self.inner.id().to_string();
+            let impl_key = if t.impl_key.is_empty() {
+                "privacy_mode_impl_mag".to_owned()
+            } else {
+                t.impl_key
+            };
+            if t.on {
+                let _ = scrap::android::call_main_service_set_by_name(
+                    "privacy_on",
+                    Some(&conn_id),
+                    None,
+                );
+                self.send(crate::common::make_privacy_mode_msg(
+                    back_notification::PrivacyModeState::PrvOnSucceeded,
+                    impl_key,
+                ))
+                .await;
+            } else {
+                let _ = scrap::android::call_main_service_set_by_name(
+                    "privacy_off",
+                    None,
+                    Some(&conn_id),
+                );
+                self.send(crate::common::make_privacy_mode_msg(
+                    back_notification::PrivacyModeState::PrvOffSucceeded,
+                    impl_key,
+                ))
+                .await;
+            }
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
         if t.on {
             self.turn_on_privacy(t.impl_key).await;
         } else {
             self.turn_off_privacy(t.impl_key).await;
+        }
+    }""",
+    )
+
+    # 4e. [P1] Add silent-retry error suppression in turn_on_privacy_inner for transient Windows unlock races
+    patch_file(
+        root,
+        "src/server/connection.rs",
+        "P1-turn-on-privacy-silent-retry",
+        """    async fn turn_on_privacy(&mut self, impl_key: String) {
+        if !self.is_authed_remote_conn() || !self.privacy_mode {
+            #[cfg(windows)]
+            self.privacy_preparation.take();
+            let msg_out = crate::common::make_privacy_mode_msg(
+                back_notification::PrivacyModeState::PrvOnFailedDenied,
+                impl_key,
+            );
+            self.send(msg_out).await;
+            return;
+        }
+
+        #[cfg(windows)]
+        let prepared_display = match self.poll_privacy_preparation(&impl_key) {
+            Ok(std::task::Poll::Pending) => return,
+            Ok(std::task::Poll::Ready(display)) => display,
+            Err(error) => {
+                const LOG_INTERVAL: Duration = Duration::from_secs(1);
+                hbb_common::throttled_log!(
+                    LOG_INTERVAL,
+                    error,
+                    "Failed to prepare privacy mode: {}",
+                    error
+                );
+                self.send(crate::common::make_privacy_mode_msg_with_details(
+                    back_notification::PrivacyModeState::PrvOnFailed,
+                    error.to_string(),
+                    impl_key,
+                ))
+                .await;
+                return;
+            }
+        };
+
+        let msg_out = if !privacy_mode::is_privacy_mode_supported() {
+            crate::common::make_privacy_mode_msg_with_details(
+                back_notification::PrivacyModeState::PrvNotSupported,
+                "Unsupported. 1 Multi-screen is not supported. 2 Please confirm the license is activated.".to_string(),
+                impl_key,
+            )
+        } else {
+            let is_pre_privacy_on = privacy_mode::is_in_privacy_mode();
+            let pre_impl_key = privacy_mode::get_cur_impl_key();
+
+            if is_pre_privacy_on {
+                if let Some(pre_impl_key) = pre_impl_key {
+                    if !privacy_mode::is_current_privacy_mode_impl(&pre_impl_key) {
+                        let off_msg = crate::common::make_privacy_mode_msg(
+                            back_notification::PrivacyModeState::PrvOffSucceeded,
+                            pre_impl_key,
+                        );
+                        self.send(off_msg).await;
+                    }
+                }
+            }
+
+            let turn_on_res = privacy_mode::turn_on_privacy(
+                &impl_key,
+                self.inner.id,
+                #[cfg(windows)]
+                prepared_display,
+            )
+            .await;
+            match turn_on_res {
+                Some(Ok(res)) => {
+                    if res {
+                        let err_msg = privacy_mode::check_privacy_mode_err(
+                            self.inner.id,
+                            self.display_idx,
+                            5_000,
+                        );
+                        if err_msg.is_empty() {
+                            privacy_mode::close_other_remote_connections_for_privacy(self.inner.id);
+                            crate::common::make_privacy_mode_msg(
+                                back_notification::PrivacyModeState::PrvOnSucceeded,
+                                impl_key,
+                            )
+                        } else {
+                            log::error!(
+                                "Check privacy mode failed: {}, turn off privacy mode.",
+                                &err_msg
+                            );
+                            let _ = Self::turn_off_privacy_to_msg(self.inner.id, String::new());
+                            crate::common::make_privacy_mode_msg_with_details(
+                                back_notification::PrivacyModeState::PrvOnFailed,
+                                err_msg,
+                                impl_key,
+                            )
+                        }
+                    } else {
+                        crate::common::make_privacy_mode_msg(
+                            back_notification::PrivacyModeState::PrvOnFailed,
+                            impl_key,
+                        )
+                    }
+                }
+                Some(Err(e)) => {
+                    log::error!("Failed to turn on privacy mode. {}", e);
+                    if privacy_mode::is_in_privacy_mode() {
+                        // Use this connection's ID so a failed request cannot disable another
+                        // connection's privacy mode: INVALID_PRIVACY_MODE_CONN_ID would bypass
+                        // the ownership check (see `check_off_conn_id`).
+                        let _ = Self::turn_off_privacy_to_msg(self.inner.id, String::new());
+                    }
+                    crate::common::make_privacy_mode_msg_with_details(
+                        back_notification::PrivacyModeState::PrvOnFailed,
+                        e.to_string(),
+                        impl_key,
+                    )
+                }
+                None => crate::common::make_privacy_mode_msg_with_details(
+                    back_notification::PrivacyModeState::PrvOffFailed,
+                    "Not supported".to_string(),
+                    impl_key,
+                ),
+            }
+        };
+        self.send(msg_out).await;
+    }""",
+        """    async fn turn_on_privacy(&mut self, impl_key: String) {
+        self.turn_on_privacy_inner(impl_key, false).await;
+    }
+
+    async fn turn_on_privacy_inner(&mut self, impl_key: String, suppress_error: bool) {
+        if !self.is_authed_remote_conn() || !self.privacy_mode {
+            #[cfg(windows)]
+            self.privacy_preparation.take();
+            if !suppress_error {
+                let msg_out = crate::common::make_privacy_mode_msg(
+                    back_notification::PrivacyModeState::PrvOnFailedDenied,
+                    impl_key,
+                );
+                self.send(msg_out).await;
+            }
+            return;
+        }
+
+        #[cfg(windows)]
+        let prepared_display = match self.poll_privacy_preparation(&impl_key) {
+            Ok(std::task::Poll::Pending) => return,
+            Ok(std::task::Poll::Ready(display)) => display,
+            Err(error) => {
+                const LOG_INTERVAL: Duration = Duration::from_secs(1);
+                hbb_common::throttled_log!(
+                    LOG_INTERVAL,
+                    error,
+                    "Failed to prepare privacy mode: {}",
+                    error
+                );
+                if !suppress_error {
+                    self.send(crate::common::make_privacy_mode_msg_with_details(
+                        back_notification::PrivacyModeState::PrvOnFailed,
+                        error.to_string(),
+                        impl_key,
+                    ))
+                    .await;
+                }
+                return;
+            }
+        };
+
+        let mut is_error = false;
+        let msg_out = if !privacy_mode::is_privacy_mode_supported() {
+            is_error = true;
+            crate::common::make_privacy_mode_msg_with_details(
+                back_notification::PrivacyModeState::PrvNotSupported,
+                "Unsupported. 1 Multi-screen is not supported. 2 Please confirm the license is activated.".to_string(),
+                impl_key,
+            )
+        } else {
+            let is_pre_privacy_on = privacy_mode::is_in_privacy_mode();
+            let pre_impl_key = privacy_mode::get_cur_impl_key();
+
+            if is_pre_privacy_on {
+                if let Some(pre_impl_key) = pre_impl_key {
+                    if !privacy_mode::is_current_privacy_mode_impl(&pre_impl_key) {
+                        let off_msg = crate::common::make_privacy_mode_msg(
+                            back_notification::PrivacyModeState::PrvOffSucceeded,
+                            pre_impl_key,
+                        );
+                        self.send(off_msg).await;
+                    }
+                }
+            }
+
+            let turn_on_res = privacy_mode::turn_on_privacy(
+                &impl_key,
+                self.inner.id,
+                #[cfg(windows)]
+                prepared_display,
+            )
+            .await;
+            match turn_on_res {
+                Some(Ok(res)) => {
+                    if res {
+                        let err_msg = privacy_mode::check_privacy_mode_err(
+                            self.inner.id,
+                            self.display_idx,
+                            5_000,
+                        );
+                        if err_msg.is_empty() {
+                            privacy_mode::close_other_remote_connections_for_privacy(self.inner.id);
+                            crate::common::make_privacy_mode_msg(
+                                back_notification::PrivacyModeState::PrvOnSucceeded,
+                                impl_key,
+                            )
+                        } else {
+                            is_error = true;
+                            log::error!(
+                                "Check privacy mode failed: {}, turn off privacy mode.",
+                                &err_msg
+                            );
+                            let _ = Self::turn_off_privacy_to_msg(self.inner.id, String::new());
+                            crate::common::make_privacy_mode_msg_with_details(
+                                back_notification::PrivacyModeState::PrvOnFailed,
+                                err_msg,
+                                impl_key,
+                            )
+                        }
+                    } else {
+                        is_error = true;
+                        crate::common::make_privacy_mode_msg(
+                            back_notification::PrivacyModeState::PrvOnFailed,
+                            impl_key,
+                        )
+                    }
+                }
+                Some(Err(e)) => {
+                    is_error = true;
+                    log::error!("Failed to turn on privacy mode. {}", e);
+                    if privacy_mode::is_in_privacy_mode() {
+                        // Use this connection's ID so a failed request cannot disable another
+                        // connection's privacy mode: INVALID_PRIVACY_MODE_CONN_ID would bypass
+                        // the ownership check (see `check_off_conn_id`).
+                        let _ = Self::turn_off_privacy_to_msg(self.inner.id, String::new());
+                    }
+                    crate::common::make_privacy_mode_msg_with_details(
+                        back_notification::PrivacyModeState::PrvOnFailed,
+                        e.to_string(),
+                        impl_key,
+                    )
+                }
+                None => {
+                    is_error = true;
+                    crate::common::make_privacy_mode_msg_with_details(
+                        back_notification::PrivacyModeState::PrvOffFailed,
+                        "Not supported".to_string(),
+                        impl_key,
+                    )
+                }
+            }
+        };
+        if !(suppress_error && is_error) {
+            self.send(msg_out).await;
         }
     }""",
     )
@@ -782,6 +1113,11 @@ def main() -> int:
                             Some(&conn_id),
                             None,
                         );
+                        conn.send(crate::common::make_privacy_mode_msg(
+                            back_notification::PrivacyModeState::PrvOnSucceeded,
+                            "privacy_mode_impl_mag".to_owned(),
+                        ))
+                        .await;
                     }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();""",
     )
@@ -1102,19 +1438,102 @@ pub fn goto_install() {
     }""",
     )
 
-    # 10. [P7] Android InputService.kt: route ASCII & hardware keys via Shizuku UID 2000 InputManager.injectInputEvent
+    # 10. [P7] Android InputService.kt: Shizuku hardware keyboard injection + wireless blind PIN/unlock payload
+    patch_file(
+        root,
+        "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/InputService.kt",
+        "P7-inputservice-companion-prefix",
+        """    companion object {
+        var ctx: InputService? = null
+        val isOpen: Boolean
+            get() = ctx != null
+    }""",
+        r"""    companion object {
+        private const val SHIZUKU_BLIND_PREFIX = "\u001eRDSK_SHIZUKU_BLIND:"
+        var ctx: InputService? = null
+        val isOpen: Boolean
+            get() = ctx != null
+    }""",
+    )
+
     patch_file(
         root,
         "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/InputService.kt",
         "P7-inputservice-shizuku-keyboard",
-        """        ke?.let { event ->
+        """    @RequiresApi(Build.VERSION_CODES.N)
+    fun onKeyEvent(data: ByteArray) {
+        val keyEvent = KeyEvent.parseFrom(data)
+        val keyboardMode = keyEvent.getMode()
+
+        var textToCommit: String? = null
+
+        // [down] indicates the key's state(down or up).
+        // [press] indicates a click event(down and up).
+        // https://github.com/rustdesk/rustdesk/blob/3a7594755341f023f56fa4b6a43b60d6b47df88d/flutter/lib/models/input_model.dart#L688
+        if (keyEvent.hasSeq()) {
+            textToCommit = keyEvent.getSeq()
+        } else if (keyboardMode == KeyboardMode.Legacy) {
+            if (keyEvent.hasChr() && (keyEvent.getDown() || keyEvent.getPress())) {
+                val chr = keyEvent.getChr()
+                if (chr != null) {
+                    textToCommit = String(Character.toChars(chr))
+                }
+            }
+        } else if (keyboardMode == KeyboardMode.Translate) {
+        } else {
+        }
+
+        Log.d(logTag, "onKeyEvent $keyEvent textToCommit:$textToCommit")
+
+        var ke: KeyEventAndroid? = null
+        if (Build.VERSION.SDK_INT < 33 || textToCommit == null) {
+            ke = KeyEventConverter.toAndroidKeyEvent(keyEvent)
+        }
+        ke?.let { event ->
             if (tryHandleVolumeKeyEvent(event)) {
                 return
             } else if (tryHandlePowerKeyEvent(event)) {
                 return
             }
         }""",
-        r"""        ke?.let { event ->
+        r"""    @RequiresApi(Build.VERSION_CODES.N)
+    fun onKeyEvent(data: ByteArray) {
+        val keyEvent = KeyEvent.parseFrom(data)
+        val keyboardMode = keyEvent.getMode()
+
+        // [P7] Intercept wireless Shizuku blind PIN/unlock control payload BEFORE logging
+        // so masked PIN/password keycodes never appear in logcat or leak into text fields.
+        if (keyEvent.hasSeq()) {
+            val rawSeq = keyEvent.getSeq()
+            if (rawSeq.startsWith(SHIZUKU_BLIND_PREFIX)) {
+                handleShizukuBlindPayload(rawSeq.substring(SHIZUKU_BLIND_PREFIX.length))
+                return
+            }
+        }
+
+        var textToCommit: String? = null
+
+        // [down] indicates the key's state(down or up).
+        // [press] indicates a click event(down and up).
+        // https://github.com/rustdesk/rustdesk/blob/3a7594755341f023f56fa4b6a43b60d6b47df88d/flutter/lib/models/input_model.dart#L688
+        if (keyEvent.hasSeq()) {
+            textToCommit = keyEvent.getSeq()
+        } else if (keyEvent.hasChr() && (keyEvent.getDown() || keyEvent.getPress())) {
+            val chr = keyEvent.getChr()
+            if (chr != null && chr > 0) {
+                textToCommit = String(Character.toChars(chr))
+            }
+        } else if (keyboardMode == KeyboardMode.Translate) {
+        } else {
+        }
+
+        Log.d(logTag, "onKeyEvent $keyEvent textToCommit:$textToCommit")
+
+        var ke: KeyEventAndroid? = null
+        if (Build.VERSION.SDK_INT < 33 || textToCommit == null) {
+            ke = KeyEventConverter.toAndroidKeyEvent(keyEvent)
+        }
+        ke?.let { event ->
             if (tryHandleVolumeKeyEvent(event)) {
                 return
             } else if (tryHandlePowerKeyEvent(event)) {
@@ -1127,6 +1546,10 @@ pub fn goto_install() {
         // FLAG_SECURE payment screens, and apps without an active Accessibility InputConnection.
         // Non-ASCII text (e.g. Chinese IME characters) continues to use inputConnection.commitText below.
         if (AndroidPrivacyHelper.isShizukuGranted()) {
+            // Skip the paired KEY_UP of a character event whose KEY_DOWN already injected DOWN+UP.
+            if (textToCommit == null && keyEvent.hasChr() && !keyEvent.getDown() && !keyEvent.getPress()) {
+                return
+            }
             val asciiText = textToCommit?.takeIf {
                 it.isNotEmpty() && it.all { ch -> ch.code in 0x20..0x7E || ch == '\n' || ch == '\t' }
             }
@@ -1159,6 +1582,30 @@ pub fn goto_install() {
         }""",
     )
 
+    patch_file(
+        root,
+        "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/InputService.kt",
+        "P7-inputservice-blind-handler",
+        """    private fun tryHandleVolumeKeyEvent(event: KeyEventAndroid): Boolean {""",
+        """    private fun handleShizukuBlindPayload(payload: String) {
+        // Format: <mode>:<pressEnter 0|1>:<delayMs>:<comma-separated keycodes>
+        val parts = payload.split(":", limit = 4)
+        if (parts.size < 4) return
+        val unlockMode = parts[0] == "unlock"
+        val pressEnter = parts[1] == "1"
+        val delayMs = parts[2].toIntOrNull() ?: 80
+        val keyCodes = parts[3]
+            .split(",")
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it > 0 }
+            .toIntArray()
+        if (keyCodes.isEmpty() && !unlockMode && !pressEnter) return
+        AndroidPrivacyHelper.runBlindInputAsync(this, unlockMode, keyCodes, pressEnter, delayMs)
+    }
+
+    private fun tryHandleVolumeKeyEvent(event: KeyEventAndroid): Boolean {""",
+    )
+
     # 11. [P8] Zero-ADB blind-operation screenshot overlay & positioning box (Desktop & Mobile)
     patch_file(
         root,
@@ -1183,6 +1630,7 @@ import './popup_menu.dart';""",
     }
     if (!isWeb) {
       toolbarItems.add(_BlindOverlayMenu(id: widget.id, ffi: widget.ffi));
+      toolbarItems.add(_ShizukuBlindInputMenu(ffi: widget.ffi));
     }""",
     )
 
@@ -1262,6 +1710,31 @@ class _BlindOverlayMenu extends StatelessWidget {
             : _ToolbarTheme.hoverInactiveColor,
       );
     });
+  }
+}
+
+class _ShizukuBlindInputMenu extends StatelessWidget {
+  final FFI ffi;
+  const _ShizukuBlindInputMenu({Key? key, required this.ffi}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (!ffi.ffiModel.isPeerAndroid) return const Offstage();
+    return _IconMenuButton(
+      icon: SizedBox(
+        width: _ToolbarTheme.buttonSize,
+        height: _ToolbarTheme.buttonSize,
+        child: const Icon(
+          Icons.dialpad,
+          color: Colors.white,
+          size: 16,
+        ),
+      ),
+      tooltip: '黑屏 Shizuku 无线键入 / 锁屏解锁',
+      onPressed: () => showShizukuBlindInputDialog(context, ffi),
+      color: _ToolbarTheme.inactiveColor,
+      hoverColor: _ToolbarTheme.hoverInactiveColor,
+    );
   }
 }""",
     )
@@ -1396,6 +1869,21 @@ import '../../common/widgets/overlay.dart';""",
                 BlindOverlayManager.instance.session(id).toggleVisibility();
               },
             ),
+            if (gFFI.ffiModel.isPeerAndroid)
+              TTextMenu(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: const [
+                    Icon(Icons.dialpad, size: 18),
+                    SizedBox(width: 8),
+                    Text('黑屏 Shizuku 无线键入 / 锁屏解锁'),
+                  ],
+                ),
+                onPressed: () {
+                  setState(() => _showEdit = false);
+                  showShizukuBlindInputDialog(context, gFFI);
+                },
+              ),
           ];
     final leadingMenus = [...blindOverlayMenus, ...mobileActionMenus];
 
