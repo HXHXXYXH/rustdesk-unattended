@@ -531,6 +531,19 @@ jobs:
         env:
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
+      - name: Replace debug APK with release-signed APK
+        if: env.HAS_ANDROID_SIGNING_KEY == 'true'
+        shell: bash
+        env:
+          ARTIFACT_VERSION: ${{ needs.resolve.outputs.artifact_version }}
+          SIGNED_APK: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+        run: |
+          TARGET="signed-apk/rustdesk-${ARTIFACT_VERSION}-arm64-v8a.apk"
+          if [ -n "$SIGNED_APK" ] && [ -f "$SIGNED_APK" ] && [ "$SIGNED_APK" != "$TARGET" ]; then
+            mv -f "$SIGNED_APK" "$TARGET"
+          fi
+          rm -f signed-apk/*.idsig
+
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -737,7 +750,7 @@ jobs:
             echo "  - \`P2\`：全平台默认开启断开自动锁屏（含断网/合盖异常断开与多端并发防误锁），Windows 端采用零闪屏锁屏时序"
             echo "  - \`P3\`：Android 远控断开后自动调用系统无障碍接口锁屏熄屏（\`GLOBAL_ACTION_LOCK_SCREEN\`）"
             echo "  - \`P4\`：Android 端内置 Shizuku 真物理熄屏（兼容 Android 9–15+，支持多会话引用计数，并**打通控制端工具栏「隐私模式」手动临时亮屏/再熄屏切换**，不再提示不支持）+ 免权限 \`0.4%\` 极暗背光防偷窥兜底"
-            echo "  - \`P5\`：Windows 首页原生集成「USB 手机熄屏」控制台（原生 Win32 \`CREATE_NO_WINDOW\` 彻底零黑框启动 \`scrcpy\`/\`adb\`、多设备 \`-s\` 独立选控、RustDesk 活跃冲突检测、6 个大陆镜像源 + SHA-256 校验、一键授权永久录屏、一键激活兼容新版 \`libshizuku.so\` 与旧版 \`start.sh\` + **ADB 黑屏盲输密码/解锁**）"
+            echo "  - \`P5\`：Windows 首页原生集成「USB 手机熄屏」控制台（原生 Win32 \`CREATE_NO_WINDOW\` 彻底零黑框启动 \`scrcpy\`/\`adb\`、多设备 \`-s\` 独立选控、RustDesk 活跃冲突检测、6 个大陆镜像源 + SHA-256 校验、**一键 ADB 升级 APK（支持同版本/签名冲突确认卸载重装）**、**一键修复全权限（永久录屏/悬浮窗/电池白名单/无障碍/新版 Shizuku \`libshizuku.so\`）** + **ADB 黑屏盲输密码/解锁**）"
             echo "  - \`P6\`：Windows 安装/卸载/静默安装自动唤起 UAC 管理员提权，彻底解决非管理员环境下 \`C:\\Windows\\Temp\` 权限不足导致的 \`0xD0000022\` 安装失败"
             echo "  - \`P7\`：Android 端 Shizuku 硬件级真键盘映射 + **无线黑屏 Shizuku 键入 / 锁屏解锁弹窗**（远控工具栏与定位框内置，\`setDisplayId(0)\` + \`FLAG_FROM_SYSTEM\` + \`WAIT_FOR_FINISH\` + \`/system/bin/input\` 兜底，无需 USB 线/ADB 即可在黑屏直接盲输支付密码或一键唤醒上滑解锁）"
             echo "  - \`P8\`：免 ADB / 免 Shizuku 黑屏盲操参考截图与定位框（Desktop 工具栏与 Mobile 更多菜单双端内置）：支持上传锁屏/支付页参考截图并自动 1:1 贴合远端画面，提供拖拽移动、四角缩放、1:1 全屏/下半屏键盘一键对齐、3×4 九宫格标尺、透明度调节与多预设本地保存，一键「锁定透传盲操」后 100% 透传点击直达黑屏，彻底兜底 ADB 掉线场景"
@@ -757,7 +770,7 @@ jobs:
             echo "  - \`P2\`: Default-enable \`Lock after session end\` (including abrupt network drops & multi-controller safety) with zero-flash Windows lock order"
             echo "  - \`P3\`: Android auto-lock screen on disconnect via \`GLOBAL_ACTION_LOCK_SCREEN\` (API 28+)"
             echo "  - \`P4\`: Android Shizuku true physical screen-off (Android 9–15+, multi-session ref-counted + controller toolbar Privacy Mode manual toggle wired directly to Android) with automatic ultra-dim (\`0.4%\`) anti-peeking fallback"
-            echo "  - \`P5\`: Windows integrated USB Android privacy console (zero-console-window Win32 \`CREATE_NO_WINDOW\` \`scrcpy\`/\`adb\` launcher, multi-device \`-s\` selector, conflict guard, Mainland China mirrors + SHA-256 verification, 1-click \`PROJECT_MEDIA\` & Shizuku \`libshizuku.so\`/\`start.sh\` activator + masked ADB KeyEvent blind unlock/payment input)"
+            echo "  - \`P5\`: Windows integrated USB Android privacy console (zero-console-window Win32 \`CREATE_NO_WINDOW\` \`scrcpy\`/\`adb\` launcher, multi-device \`-s\` selector, conflict guard, Mainland China mirrors + SHA-256 verification, **1-click ADB APK upgrade with signature-conflict uninstall confirmation**, **1-click all-permissions repair (MediaProjection/overlay/battery/Accessibility/Shizuku \`libshizuku.so\`)** + masked ADB KeyEvent blind unlock/payment input)"
             echo "  - \`P6\`: Windows installer/uninstaller auto-UAC elevation (\`runas\`) before staging in \`C:\\Windows\\Temp\`, fixing \`0xD0000022\` access-denied failures"
             echo "  - \`P7\`: Android Shizuku hardware keyboard injection + **wireless Shizuku blind PIN/payment input & lock-screen unlock dialog** right inside the remote toolbar/overlay (\`setDisplayId(0)\`, \`FLAG_FROM_SYSTEM\`, \`WAIT_FOR_FINISH\`, \`/system/bin/input\` fallback; zero USB/ADB required)"
             echo "  - \`P8\`: Zero-ADB/zero-Shizuku blind-operation reference screenshot & positioning box (Desktop toolbar + Mobile More menu): upload a local lock/payment screen screenshot auto-aligned 1:1 to live remote display bounds, drag/4-corner-resize positioning frame with 3x4 keypad grid, opacity slider & saved presets, then lock into 100% click-through (\`IgnorePointer\`) mode so touches pass directly to FLAG_SECURE black screens even if ADB drops"

@@ -4,6 +4,7 @@ import 'dart:ffi' hide Size;
 import 'dart:io';
 
 import 'package:ffi/ffi.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
@@ -2058,6 +2059,291 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
 
+  Future<String?> _pickLocalApkFile() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['apk'],
+        allowMultiple: false,
+        dialogTitle: '选择要安装 / 升级的 Android APK 安装包',
+      );
+      if (result != null && result.files.isNotEmpty) {
+        final path = result.files.single.path;
+        if (path != null && path.isNotEmpty) return path;
+      }
+      return null;
+    } catch (_) {
+      const psScript = r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Select Android APK'
+$dlg.Filter = 'Android APK (*.apk)|*.apk|All files (*.*)|*.*'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  Write-Output $dlg.FileName
+}
+''';
+      final res = await _WinHiddenProcess.runHidden(
+        'powershell.exe',
+        ['-NoProfile', '-WindowStyle', 'Hidden', '-STA', '-Command', psScript],
+        timeout: const Duration(minutes: 2),
+      );
+      final out = res.stdout.trim();
+      return out.isNotEmpty ? out : null;
+    }
+  }
+
+  Future<void> _repairAllRustDeskPermissions(
+    String adb,
+    _AdbDevice device, {
+    String? prefixBanner,
+  }) async {
+    if (!mounted) return;
+    setState(() {
+      _busy = true;
+      _downloadProgress = null;
+      _status =
+          '${prefixBanner != null ? '$prefixBanner\n' : ''}正在为 ${device.displayName} 一键修复全权限（永久录屏 + 悬浮窗 + 电池白名单 + 无障碍 + Shizuku）...';
+    });
+
+    const repairShell =
+        r'PKG=com.carriez.flutter_hbb; '
+        r'SVC="$PKG/$PKG.InputService"; '
+        r'appops set "$PKG" PROJECT_MEDIA allow && echo "OK:PROJECT_MEDIA" || echo "FAIL:PROJECT_MEDIA"; '
+        r'appops set "$PKG" SYSTEM_ALERT_WINDOW allow && echo "OK:OVERLAY" || echo "FAIL:OVERLAY"; '
+        r'dumpsys deviceidle whitelist +"$PKG" >/dev/null 2>&1 && echo "OK:BATTERY" || echo "WARN:BATTERY"; '
+        r'CUR=$(settings get secure enabled_accessibility_services 2>/dev/null | tr -d "\r"); '
+        r'if [ -z "$CUR" ] || [ "$CUR" = "null" ]; then NEXT="$SVC"; '
+        r'else case ":$CUR:" in *":$SVC:"*) NEXT="$CUR";; *) NEXT="$CUR:$SVC";; esac; fi; '
+        r'settings put secure enabled_accessibility_services "$NEXT" && settings put secure accessibility_enabled 1 && echo "OK:ACCESSIBILITY" || echo "FAIL:ACCESSIBILITY"; '
+        r'P=$(pm path moe.shizuku.privileged.api 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d "\r"); '
+        r'D=${P%/*}; '
+        r'if [ -n "$D" ] && [ -x "$D/lib/arm64/libshizuku.so" ]; then "$D/lib/arm64/libshizuku.so" >/dev/null 2>&1 && echo "OK:SHIZUKU" || echo "WARN:SHIZUKU"; '
+        r'elif [ -n "$D" ] && [ -x "$D/lib/arm/libshizuku.so" ]; then "$D/lib/arm/libshizuku.so" >/dev/null 2>&1 && echo "OK:SHIZUKU" || echo "WARN:SHIZUKU"; '
+        r'elif [ -f /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh ]; then sh /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh >/dev/null 2>&1 && echo "OK:SHIZUKU" || echo "WARN:SHIZUKU"; '
+        r'else echo "SKIP:SHIZUKU"; fi; '
+        r'am start -n "$PKG/.MainActivity" >/dev/null 2>&1 && echo "OK:LAUNCH" || echo "WARN:LAUNCH"';
+
+    try {
+      final res = await _WinHiddenProcess.runHidden(
+        adb,
+        ['-s', device.serial, 'shell', repairShell],
+        workingDirectory: File(adb).parent.path,
+        timeout: const Duration(seconds: 25),
+      );
+      final out = '${res.stdout}\n${res.stderr}';
+      String badge(String key, String label) {
+        if (out.contains('OK:$key')) return '✅ $label';
+        if (out.contains('SKIP:$key')) return '⏭️ $label(未安装)';
+        if (out.contains('WARN:$key')) return '⚠️ $label';
+        return '❌ $label';
+      }
+
+      final summary = [
+        badge('PROJECT_MEDIA', '永久录屏'),
+        badge('OVERLAY', '悬浮窗'),
+        badge('BATTERY', '电池白名单'),
+        badge('ACCESSIBILITY', '无障碍服务'),
+        badge('SHIZUKU', 'Shizuku'),
+        badge('LAUNCH', '拉起主界面'),
+      ].join('  ');
+
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _status =
+              '${prefixBanner != null ? '$prefixBanner\n' : ''}[${device.displayName}] 全权限修复结果：\n$summary';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _status =
+              '${prefixBanner != null ? '$prefixBanner\n' : ''}[${device.displayName}] 修复全权限失败：$e';
+        });
+      }
+    }
+  }
+
+  Future<void> _onClickRepairAllPermissions() async {
+    final scrcpy = await _findScrcpyExe();
+    final adb = _findAdbExe(scrcpy);
+    if (adb == null) {
+      setState(() {
+        _status = '未找到 adb.exe，请先点击「自动下载官方 scrcpy」（内置最新 adb.exe）。';
+      });
+      return;
+    }
+    final device = _selectedDevice;
+    if (device == null || !device.isOnline) {
+      setState(() {
+        _status = '请先连接并选中一台在线 USB/ADB 设备后再修复全权限。';
+      });
+      return;
+    }
+    await _repairAllRustDeskPermissions(adb, device);
+  }
+
+  Future<void> _showAdbInstallUpgradeApkFlow() async {
+    final scrcpy = await _findScrcpyExe();
+    final adb = _findAdbExe(scrcpy);
+    if (adb == null) {
+      setState(() {
+        _status = '未找到 adb.exe，请先点击「自动下载官方 scrcpy」（内置最新 adb.exe）。';
+      });
+      return;
+    }
+    final device = _selectedDevice;
+    if (device == null || !device.isOnline) {
+      setState(() {
+        _status = '请先连接并选中一台在线 USB/ADB 设备后再升级 APK。';
+      });
+      return;
+    }
+
+    final apkPath = await _pickLocalApkFile();
+    if (apkPath == null || apkPath.isEmpty || !mounted) return;
+    final apkFile = File(apkPath);
+    if (!apkFile.existsSync()) {
+      setState(() => _status = '所选 APK 文件不存在：$apkPath');
+      return;
+    }
+    final apkName = apkPath.split(RegExp(r'[\\/]')).last;
+    final looksLikeRustDesk = apkName.toLowerCase().contains('rustdesk');
+
+    setState(() {
+      _busy = true;
+      _downloadProgress = null;
+      _status =
+          '正在为 ${device.displayName} 静默覆盖安装 $apkName（adb install -r -d -g）...';
+    });
+
+    try {
+      var res = await _WinHiddenProcess.runHidden(
+        adb,
+        ['-s', device.serial, 'install', '-r', '-d', '-g', apkPath],
+        workingDirectory: File(adb).parent.path,
+        timeout: const Duration(seconds: 90),
+      );
+      var combined = '${res.stdout}\n${res.stderr}'.trim();
+
+      if (res.exitCode == 0 && combined.contains('Success')) {
+        if (looksLikeRustDesk) {
+          await _repairAllRustDeskPermissions(
+            adb,
+            device,
+            prefixBanner: '✅ 已无损覆盖升级 $apkName（保留原有配置）！',
+          );
+        } else if (mounted) {
+          setState(() {
+            _busy = false;
+            _status = '✅ [${device.displayName}] 已静默安装 $apkName！';
+          });
+        }
+        return;
+      }
+
+      // Check for signature mismatch / same-version / downgrade conflict requiring clean uninstall first.
+      final lower = combined.toLowerCase();
+      final isIncompatible = lower.contains('install_failed_update_incompatible') ||
+          lower.contains('install_failed_version_downgrade') ||
+          lower.contains('install_failed_already_exists') ||
+          lower.contains('signatures do not match');
+
+      if (!isIncompatible || !mounted) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _status =
+                '⚠️ [${device.displayName}] 安装 $apkName 失败（返回码 ${res.exitCode}）：\n$combined';
+          });
+        }
+        return;
+      }
+
+      setState(() => _busy = false);
+      final targetPkg = await showDialog<String>(
+        context: context,
+        builder: (_) => _UninstallReinstallConfirmDialog(
+          apkName: apkName,
+          defaultPackageName: looksLikeRustDesk ? 'com.carriez.flutter_hbb' : '',
+          rawError: combined,
+        ),
+      );
+
+      if (targetPkg == null || targetPkg.trim().isEmpty || !mounted) {
+        setState(() {
+          _status = '已取消卸载重装（保留手机上原有版本与配置）。';
+        });
+        return;
+      }
+
+      final pkg = targetPkg.trim();
+      setState(() {
+        _busy = true;
+        _downloadProgress = null;
+        _status =
+            '正在卸载旧版 $pkg 并重新安装 $apkName，请稍候...';
+      });
+
+      final uninst = await _WinHiddenProcess.runHidden(
+        adb,
+        ['-s', device.serial, 'uninstall', pkg],
+        workingDirectory: File(adb).parent.path,
+        timeout: const Duration(seconds: 30),
+      );
+      final uninstOut = '${uninst.stdout}\n${uninst.stderr}'.trim();
+      if (uninst.exitCode != 0 && !uninstOut.toLowerCase().contains('unknown package')) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _status = '⚠️ 卸载旧版 $pkg 失败：\n$uninstOut';
+          });
+        }
+        return;
+      }
+
+      res = await _WinHiddenProcess.runHidden(
+        adb,
+        ['-s', device.serial, 'install', '-g', apkPath],
+        workingDirectory: File(adb).parent.path,
+        timeout: const Duration(seconds: 90),
+      );
+      combined = '${res.stdout}\n${res.stderr}'.trim();
+      if (res.exitCode != 0 || !combined.contains('Success')) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _status = '⚠️ 已卸载旧版，但重新安装 $apkName 失败：\n$combined';
+          });
+        }
+        return;
+      }
+
+      if (pkg == 'com.carriez.flutter_hbb') {
+        await _repairAllRustDeskPermissions(
+          adb,
+          device,
+          prefixBanner:
+              '✅ 已卸载旧版并安装 $apkName！（提示：卸载重装会重置自建 Server/Key 与密码，请打开 scrcpy 重新填入）',
+        );
+      } else if (mounted) {
+        setState(() {
+          _busy = false;
+          _status = '✅ [${device.displayName}] 已卸载旧版 $pkg 并安装 $apkName！';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _status = '[${device.displayName}] ADB 安装/升级 APK 异常：$e';
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -2302,6 +2588,20 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
                     icon: const Icon(Icons.lock_open_outlined, size: 16),
                     label: const Text('黑屏盲输密码 / 锁屏解锁'),
                   ),
+                  OutlinedButton.icon(
+                    onPressed: (_busy || selected == null || !selected.isOnline)
+                        ? null
+                        : _showAdbInstallUpgradeApkFlow,
+                    icon: const Icon(Icons.system_update_alt, size: 16),
+                    label: const Text('一键 ADB 升级 APK'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: (_busy || selected == null || !selected.isOnline)
+                        ? null
+                        : _onClickRepairAllPermissions,
+                    icon: const Icon(Icons.build_circle_outlined, size: 16),
+                    label: const Text('一键修复全权限'),
+                  ),
                 ],
               ),
               const SizedBox(height: 12),
@@ -2362,6 +2662,119 @@ Remove-Item \$tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
             size: 18,
           ),
           label: Text(isRunningSelected ? '停止该设备操控' : '启动真熄屏操控'),
+        ),
+      ],
+    );
+  }
+}
+
+class _UninstallReinstallConfirmDialog extends StatefulWidget {
+  final String apkName;
+  final String defaultPackageName;
+  final String rawError;
+
+  const _UninstallReinstallConfirmDialog({
+    required this.apkName,
+    required this.defaultPackageName,
+    required this.rawError,
+  });
+
+  @override
+  State<_UninstallReinstallConfirmDialog> createState() =>
+      _UninstallReinstallConfirmDialogState();
+}
+
+class _UninstallReinstallConfirmDialogState
+    extends State<_UninstallReinstallConfirmDialog> {
+  late final TextEditingController _pkgCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _pkgCtrl = TextEditingController(text: widget.defaultPackageName);
+  }
+
+  @override
+  void dispose() {
+    _pkgCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isRustDesk = _pkgCtrl.text.trim() == 'com.carriez.flutter_hbb';
+    return AlertDialog(
+      title: Row(
+        children: const [
+          Icon(Icons.warning_amber_rounded, color: Colors.orange, size: 22),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '同版本 / 签名不一致，需先卸载旧版',
+              style: TextStyle(fontSize: 16),
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 460,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '直接覆盖安装 ${widget.apkName} 被系统拒绝（通常是不同云构建的 debug 签名不一致或同版本号冲突）：',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).dividerColor.withOpacity(0.15),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  widget.rawError,
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _pkgCtrl,
+                decoration: const InputDecoration(
+                  labelText: '要卸载的旧版包名（RustDesk 为 com.carriez.flutter_hbb）',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                isRustDesk
+                    ? '⚠️ 注意：卸载旧版会清空手机端 RustDesk 的自建 Server / Key 与固定密码！装完新版后会自动修复永久录屏、悬浮窗、无障碍与 Shizuku，随后可通过 scrcpy 重新填入服务器与密码。\n（若想以后无损直接覆盖不丢配置，可在 GitHub 仓库 Secrets 配置固定签名密钥 ANDROID_SIGNING_KEY。）'
+                    : '⚠️ 注意：卸载旧版将清空该应用原有数据，随后安装所选新版 APK。',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(backgroundColor: Colors.orange),
+          onPressed: _pkgCtrl.text.trim().isEmpty
+              ? null
+              : () => Navigator.of(context).pop(_pkgCtrl.text.trim()),
+          icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+          label: const Text('卸载旧版并安装新版'),
         ),
       ],
     );
